@@ -1899,6 +1899,8 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     unsigned processed = 0;
     MtkAwdl::DataTxBatch batch;
     while (dataQueued && processed++ < budget) {
+        if (visiting && clockUS() >= counts.visitTxUntil)
+            break;
         if (usUntilAway != UINT64_MAX &&
             usUntilAway <= baseEarlyUS + uint64_t(inFlight + 1) * estPktUS)
             break;
