@@ -2357,9 +2357,9 @@ void AirportItlwm::flushAwdlRx()
     IOLockUnlock(awdlRegistrationLock);
 }
 
-void AirportItlwm::serviceAwdlSlots(const uint8_t *slots, uint8_t urgent, uint64_t until)
+void AirportItlwm::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *intent)
 {
-    if (fHalService) fHalService->serviceAwdlSlots(slots, urgent, until);
+    if (fHalService) fHalService->serviceAwdlSlots(slots, intent);
 }
 
 void mtkAwdlChannelChanged(IOEthernetController *owner)
