@@ -78,8 +78,9 @@ static void testBaActionAndState()
     ItlAWDL::write16(response + 27, 0);
     ItlAWDL::write16(response + 29, (80 << 6) | baImmediate | (1 << 2));
     assert(parseBaResponse(response, sizeof(response), result) && !ba.accept(result, 2000));
-    ItlAWDL::write16(response + 29, (80 << 6) | baImmediate);
-    assert(parseBaResponse(response, sizeof(response), result) && ba.accept(result, 2000));
+    ItlAWDL::write16(response + 29, (80 << 6) | baImmediate | baAmsdu);
+    assert(parseBaResponse(response, sizeof(response), result) && result.amsdu() && ba.accept(result, 2000, true));
+    assert(ba.amsdu);
     assert(!ba.accept(result, 2000) && ba.window == 64 && ba.nextSequence == ba.ssn);
     assert(!ba.activate(0) && (dataBaFlags(0, true, ba, true, MT_PHY_TYPE_VHT) & MT_TXD3_BA_DISABLE));
     assert(ba.holdData() && !ba.expired(2000 + TxBa::commitUS - 1) && ba.expired(2000 + TxBa::commitUS));
@@ -118,7 +119,7 @@ struct ieee80211_node {};
 constexpr int IEEE80211_S_RUN = 4, IEEE80211_STATUS_REFUSED = 37, MBUF_DONTWAIT = 1;
 enum class MwxAwdlTx { BaRequest, BaAction };
 struct mwx_softc {
-    bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_tx_amsdu, sc_resetting;
+    bool sc_awdl_dev_active, sc_awdl_ba_enabled, sc_awdl_rx_ba_enabled, sc_awdl_offchan_rx_ba, sc_awdl_tx_amsdu, sc_resetting;
     struct { int ic_state; ieee80211_node *ic_bss; } sc_ic;
     struct { struct { ieee80211_node ni; } vif_mn; } sc_vif;
     uint8_t sc_awdl_mac[6], sc_awdl_tx_channel;
@@ -126,8 +127,18 @@ struct mwx_softc {
     MwxOffchannel::State sc_offchan;
     MtkAwdl::RxReorder<mbuf_t> sc_awdl_reorder[rxBaTids];
     MtkAwdl::AnnouncementCompletions sc_awdl_completions;
+    struct {
+        MtkAwdl::BaRequest request;
+        uint8_t mac[6];
+        uint8_t channel;
+        bool valid;
+    } sc_awdl_pending_rx_ba;
     int sc_nswq, sc_awdl_ba_task;
 };
+static bool peerRequestAllowed = false;
+static bool mwx_awdl_try_request_peer(struct mwx_softc *, const uint8_t *, uint8_t) {
+    return peerRequestAllowed;
+}
 size_t mbuf_pkthdr_len(mbuf_t packet) { return packet->length; }
 int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *out) {
     assert(offset + length <= packet->length);
@@ -136,24 +147,27 @@ int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *out) {
 }
 void IOLog(const char *, ...) {}
 static void mwx_awdl_ba_error(struct mwx_softc *, uint32_t, bool, bool = false);
-static unsigned scheduledTasks;
+static unsigned scheduledTasks, awayWakeups;
 void task_add(int, int *) { ++scheduledTasks; }
+void wakeup(void *) { ++awayWakeups; }
 static uint64_t rxBaNowUS = 2000;
 uint64_t mwx_now_us() { return rxBaNowUS; }
 
 static std::vector<int> rxBaCommands;
 static uint32_t rxBaMcuError;
+static uint64_t advanceNowAfterProgramRxBa;
 
 struct MwxAwdlPeerFirmware {
-    bool canInstall(uint8_t channel) const { return channel == 157; }
+    bool canInstall(uint8_t channel) const { return channel == 157 || channel == 149; }
     uint32_t clearRxBa(RxBa &ba, const uint8_t *) const {
         rxBaCommands.push_back(2);
         ba.active = ba.firmwareMayExist = false;
         return 0;
     }
-    uint32_t programRxBa(RxBa &ba, const uint8_t *, bool enable) const {
+    uint32_t programRxBa(RxBa &ba, const uint8_t *, bool enable, uint8_t = 0) const {
         assert(enable && ba.firmwareMayExist && !ba.active);
         rxBaCommands.push_back(1);
+        rxBaNowUS += advanceNowAfterProgramRxBa;
         return rxBaMcuError;
     }
 };
@@ -380,6 +394,97 @@ static void testAwayBaDecline()
     sc.sc_offchan.phase = Phase::Leaving;
     assert(mwx_awdl_ba_rx(&sc, &packet, 149));
     assert(rxBaCommands.empty() && scheduledTasks == tasks && !sc.sc_awdl_peer.rxBa[5].pending);
+
+    // By default (sc_awdl_offchan_rx_ba == false), away ADDBA requests are declined
+    // with status 37 both before and after WCID 14 is active on ch 149 (so off-channel
+    // TX BA can operate without unstable off-channel RX BA).
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.away = 149;
+    sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
+    sc.sc_awdl_peer = {};
+    sc.sc_awdl_rx_ba_enabled = sc.sc_awdl_ba_enabled = sc.sc_awdl_tx_amsdu = true;
+    sc.sc_awdl_offchan_rx_ba = false;
+    peerRequestAllowed = true;
+    buildBaRequest(frame, nextMac, firstMac, 31, 500);
+    auto declinesBefore = c.peerBaRxAwayDeclines;
+    rxBaCommands.clear();
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(rxBaCommands == std::vector<int>{4} && c.peerBaRxAwayDeclines == declinesBefore + 1);
+    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    sc.sc_awdl_peer.active = true;
+    sc.sc_awdl_peer.channel = 149;
+    memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
+    rxBaCommands.clear();
+    declinesBefore = c.peerBaRxAwayDeclines;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(rxBaCommands == std::vector<int>{4} && c.peerBaRxAwayDeclines == declinesBefore + 1);
+    assert(!sc.sc_awdl_peer.rxBa[0].pending);
+    sc.sc_awdl_peer = {};
+
+    // When off-channel RX BA is explicitly enabled, an uninstalled away peer stashes
+    // pendingRxBa for WCID 14 installation instead of declining with status 37; once
+    // WCID 14 is active on channel 149, both RX BA and TX BA negotiate and accept cleanly.
+    sc.sc_awdl_offchan_rx_ba = true;
+    const auto prevDeclines = c.peerBaRxAwayDeclines;
+    buildBaRequest(frame, nextMac, firstMac, 33, 512);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(c.peerBaRxAwayDeclines == prevDeclines && sc.sc_awdl_pending_rx_ba.valid);
+    assert(sc.sc_awdl_pending_rx_ba.channel == 149 && sc.sc_awdl_pending_rx_ba.request.ssn == 512);
+    peerRequestAllowed = false;
+
+    sc.sc_awdl_peer.active = true;
+    sc.sc_awdl_peer.channel = 149;
+    memcpy(sc.sc_awdl_peer.mac, nextMac, 6);
+    rxBaCommands.clear();
+    const auto wakesBefore = awayWakeups;
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149) && sc.sc_awdl_peer.rxBa[0].pending && awayWakeups == wakesBefore + 1);
+    MwxAwdlPeerFirmware firmware;
+    mwx_awdl_rx_ba_service(&sc, firmware, 0);
+    assert((rxBaCommands == std::vector<int>{1, 3}) && sc.sc_awdl_peer.rxBa[0].active);
+    assert(sc.sc_awdl_reorder[0].head == 512);
+
+    // If visitEnd expires during programRxBa so mwx_awdl_ba_send returns EBUSY,
+    // RxBa activates immediately and sets responsePending to send ADDBA Resp on the next visit
+    // (including across same-band 157 <-> 149 when offchan is enabled) without re-running MCU commands.
+    sc.sc_offchan.enabled = true;
+    sc.sc_awdl_peer.width = {CMD_CBW_20MHZ, 149};
+    assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 149, true));
+    assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true));
+    assert(!sc.sc_awdl_peer.usableOnChannel(nextMac, 6, true));
+    buildBaRequest(frame, nextMac, firstMac, 44, 600);
+    ItlAWDL::write16(frame + 27, (64 << 6) | (2 << 2) | baImmediate);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149) && sc.sc_awdl_peer.rxBa[2].pending);
+    rxBaCommands.clear();
+    advanceNowAfterProgramRxBa = 80000;  // Visit expires right as programRxBa finishes.
+    mwx_awdl_rx_ba_service(&sc, firmware, 2);
+    advanceNowAfterProgramRxBa = 0;
+    assert((rxBaCommands == std::vector<int>{1}) && sc.sc_awdl_peer.rxBa[2].active &&
+           sc.sc_awdl_peer.rxBa[2].responsePending);
+    // Next opportunity on home channel 157 (dual-channel 5 GHz peer!) sends the deferred ADDBA Resp with 0 MCU cmds.
+    sc.sc_offchan.phase = Phase::Home;
+    rxBaCommands.clear();
+    mwx_awdl_rx_ba_service(&sc, firmware, 2);
+    assert((rxBaCommands == std::vector<int>{3}) && !sc.sc_awdl_peer.rxBa[2].responsePending);
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
+
+    sc.sc_awdl_peer.ba.request(41, rxBaNowUS);
+    uint8_t respFrame[baRequestLength];
+    buildBaHeader(respFrame, sizeof(respFrame), nextMac, firstMac, baResponse);
+    respFrame[26] = 41;
+    ItlAWDL::write16(respFrame + 27, 0);
+    ItlAWDL::write16(respFrame + 29, (64 << 6) | baImmediate | baAmsdu);
+    Packet respPkt{respFrame, sizeof(respFrame)};
+    assert(mwx_awdl_ba_rx(&sc, &respPkt, 149));
+    assert(sc.sc_awdl_peer.ba.accepted() && sc.sc_awdl_peer.ba.amsdu);
+    assert(sc.sc_awdl_completions.baTrace.gen > 0 &&
+           strstr(sc.sc_awdl_completions.baTrace.text, "TRESP") != nullptr);
+    // BaTrace slides out oldest entries without overflowing its fixed buffer.
+    MtkAwdl::BaTrace trace{};
+    for (uint32_t i = 0; i < 40; ++i)
+        trace.log(i * 10000ULL, "RREQ", 0, i, i + 1, 149);
+    assert(trace.gen == 40 && strlen(trace.text) < MtkAwdl::BaTrace::capacity);
+    assert(strstr(trace.text, "390:RREQ 0/39/40/149") != nullptr);
 }
 
 static void testBaRetryBudget()

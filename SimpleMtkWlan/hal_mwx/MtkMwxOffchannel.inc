@@ -68,10 +68,11 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
 }
 
 static bool
-mwx_offchan_ready(struct mwx_softc *sc)
+mwx_offchan_ready(struct mwx_softc *sc, bool allowPeerBusy = false)
 {
     const auto &ic = sc->sc_ic;
-    return sc->sc_hwtype == MWX_HW_MT7922 && sc->sc_awdl_dev_active && sc->sc_awdl_want_dev && !sc->sc_awdl_peer_busy &&
+    return sc->sc_hwtype == MWX_HW_MT7922 && sc->sc_awdl_dev_active && sc->sc_awdl_want_dev &&
+        (allowPeerBusy || !sc->sc_awdl_peer_busy) &&
         !sc->sc_detaching && !sc->sc_suspended && !sc->sc_sys_suspended && !sc->sc_resetting &&
         sc->sc_fw_loaded && sc->sc_memh && ic.ic_state == IEEE80211_S_RUN &&
         sc->sc_ns_state == IEEE80211_S_RUN && (ic.ic_if.if_flags & IFF_RUNNING) &&
@@ -104,6 +105,17 @@ struct MwxVisitRadio {
     void sleepUntil(uint64_t end) {
         const auto t = now();
         if (end > t) tsleep_nsec(&sc->sc_offchan, 0, "mwxvisit", (end - t) * 1000);
+    }
+    void servicePeer() {
+        mwx_offchan_service_awdl_peer(sc);
+    }
+    void waitPeerIdle() {
+        const auto end = now() + 50000;
+        while (sc->sc_awdl_peer_busy) {
+            const auto t = now();
+            if (t >= end) break;
+            tsleep_nsec(&sc->sc_awdl_peer_busy, 0, "mwxpeer", min(uint64_t(1000), end - t) * 1000);
+        }
     }
     int drain() {
         const auto end = now() + 5000;
@@ -278,7 +290,7 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     const bool changed = memcmp(v.slots, eligible, sizeof(eligible)) != 0;
     if (changed) memcpy(v.slots, eligible, sizeof(v.slots));
     if (v.phase != Phase::Home) {
-        if (!mwx_offchan_ready(sc)) mwx_offchan_cancel(sc);
+        if (!mwx_offchan_ready(sc, v.phase == Phase::Away)) mwx_offchan_cancel(sc);
         else if (!v.cancelled && v.phase != Phase::Leaving &&
                  (changed || wasAligned || v.peerAligned(now) || wasBoosted != v.discoveryBoost)) {
             const auto plan = v.plan(now);

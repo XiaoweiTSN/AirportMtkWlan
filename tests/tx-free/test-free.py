@@ -28,10 +28,11 @@ struct mwx_softc {
  struct { uint8_t fixedMcs; } sc_awdl_he;
  void *sc_awdl_controller;
  struct { unsigned num_streams; } sc_capa;
- struct { bool active; uint64_t lastDataAckUS; uint8_t mac[6]; } sc_awdl_peer;
+ struct { bool active; uint8_t channel; uint64_t lastDataAckUS; uint8_t mac[6]; } sc_awdl_peer;
  struct {int mt_count;mwx_txwi mt_data[16];} sc_txwi;
  MtkAwdl::AnnouncementCompletions sc_awdl_completions;
  uint32_t sc_awdl_channel_epoch;
+ uint8_t sc_awdl_tx_channel;
 };
 void mwx_dma_tx_cleanup(mwx_softc*,int*){}
 mbuf* m_pullup(mbuf*m,size_t){return m;}
@@ -152,6 +153,14 @@ int main(int argc,char**argv){
  assert(counts.lastStatus==lastStatus && counts.dataFailed==2 && counts.failed==1);
  assert(rate_acks==1 && rate_fails==1);
  assert(counts.peerBaReqAcked==0 && counts.peerBaReqFailed==0);
+ assert(counts.peerBaRxRespAcked==0 && counts.peerBaRxRespFailed==1);
+ auto baActionOk=packet(12);
+ auto actionOkEvents=mtod(baActionOk,uint32_t*);
+ actionOkEvents[0]=1u<<16;
+ actionOkEvents[2]=(7u<<16);
+ sc.sc_txwi.mt_data[7]={1,MwxAwdlTx::BaAction};
+ mwx_mac_tx_free(&sc,baActionOk);
+ assert(counts.peerBaRxRespAcked==1 && counts.peerBaRxRespFailed==1);
  auto requests=packet(8+3*4);
  auto reqEvents=mtod(requests,uint32_t*);
  reqEvents[0]=3u<<16;
@@ -213,6 +222,17 @@ int main(int argc,char**argv){
  assert(!sc.sc_offchan.lastHomeData);
  ack(sc,other,10,0,0);
  assert(sc.sc_offchan.lastHomeData == 1000);
+ // Off-channel failures during active visit (< txUntil) feed rate control, while boundary/post-visit failures do not.
+ const auto prevFails = rate_fails;
+ sc.sc_offchan.phase = Phase::Away; sc.sc_offchan.away = 149; sc.sc_offchan.visitEnd = 50000;
+ ack(sc,other,10,149,1);
+ assert(rate_fails == prevFails + 1);
+ sc.sc_offchan.visitEnd = 15500; // txUntil() = 500 <= now (1000): inside departure margin
+ ack(sc,other,10,149,1);
+ assert(rate_fails == prevFails + 1);
+ sc.sc_offchan.phase = Phase::Home;
+ ack(sc,other,10,149,1);
+ assert(rate_fails == prevFails + 1);
  puts("PASS: AWDL completion attribution & rate feedback, short headers,64 valid mixed PAIR/MSDU events,63 truncated PAIR lists; extracted firmware TX-free parser ASan/UBSan.");
 }
 '''

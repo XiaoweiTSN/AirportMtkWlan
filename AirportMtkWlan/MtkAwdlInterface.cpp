@@ -1448,18 +1448,40 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
         return;
     if (counts.peerWcidActive) {
         dataActivity.note(counts.peerMac, counts.peerLastDataAckUS);
-        if (!queuedUnicastPeer() && (!lastCompletions.peerWcidActive ||
+        if (!visiting && !queuedUnicastPeer() && (!lastCompletions.peerWcidActive ||
             memcmp(lastCompletions.peerMac, counts.peerMac, sizeof(counts.peerMac))))
             bindTimingPeer(counts.peerMac, clockUS());
     }
     serviceNativeKeepalives(controller, clockUS(), counts.unicastAcks);
     lastCompletions.awayAck = counts.awayAck;
     lastCompletions.offchan2g = counts.offchan2g;
+    if (dataRxSeen != publishedDataRxSeen) {
+        publishedDataRxSeen = dataRxSeen;
+        setProperty("MtkAwdlIPv6RadioRx", dataRxSeen, 32);
+        setProperty("MtkAwdlRxDataUnicast", dataRxUnicast, 32);
+        setProperty("MtkAwdlRxDataMulticast", dataRxMulticast, 32);
+    }
+    if (dataRxDelivered != publishedDataRxDelivered) {
+        publishedDataRxDelivered = dataRxDelivered;
+        setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+    }
+    if (dataOffered != publishedDataOffered) {
+        publishedDataOffered = dataOffered;
+        setProperty("MtkAwdlIPv6SkywalkAccepted", dataOffered, 32);
+    }
+    if (dataTxQueued != publishedDataTxQueued) {
+        publishedDataTxQueued = dataTxQueued;
+        setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
+        setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
+    }
     if ((counts.sent == lastCompletions.sent && counts.failed == lastCompletions.failed &&
          counts.dataSent == lastCompletions.dataSent && counts.dataFailed == lastCompletions.dataFailed &&
          counts.txRateIdx == lastCompletions.txRateIdx &&
          counts.peerWcid == lastCompletions.peerWcid &&
          counts.peerWcidActive == lastCompletions.peerWcidActive &&
+         counts.peerChannel == lastCompletions.peerChannel &&
+         counts.peerTxAmsdu == lastCompletions.peerTxAmsdu &&
+         counts.peerBaAmsdu == lastCompletions.peerBaAmsdu &&
          !memcmp(counts.peerMac, lastCompletions.peerMac, sizeof(counts.peerMac)) &&
          counts.peerWcidErrors == lastCompletions.peerWcidErrors &&
          counts.peerWcidLastError == lastCompletions.peerWcidLastError &&
@@ -1471,12 +1493,18 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
          counts.peerBaReqFailed == lastCompletions.peerBaReqFailed &&
          counts.peerBaRxAny == lastCompletions.peerBaRxAny &&
          counts.peerBaRxRespSent == lastCompletions.peerBaRxRespSent &&
+         counts.peerBaRxRespAcked == lastCompletions.peerBaRxRespAcked &&
+         counts.peerBaRxRespFailed == lastCompletions.peerBaRxRespFailed &&
          counts.peerBaRxReq == lastCompletions.peerBaRxReq &&
          counts.peerTxStatus == lastCompletions.peerTxStatus &&
          counts.unicastLastFailStatus == lastCompletions.unicastLastFailStatus &&
          counts.peerTxSampleRequests == lastCompletions.peerTxSampleRequests &&
          counts.peerAggTxSent == lastCompletions.peerAggTxSent &&
          counts.peerAggTxFailed == lastCompletions.peerAggTxFailed &&
+         counts.peerAggTxAway == lastCompletions.peerAggTxAway &&
+         counts.peerAggTxHome == lastCompletions.peerAggTxHome &&
+         counts.peerNonAggTxSent == lastCompletions.peerNonAggTxSent &&
+         counts.peerNonAggTxFailed == lastCompletions.peerNonAggTxFailed &&
          counts.peerAggLastStatus == lastCompletions.peerAggLastStatus &&
          counts.bgScanDeferred == lastCompletions.bgScanDeferred &&
          counts.peerWtblProfile == lastCompletions.peerWtblProfile &&
@@ -1492,6 +1520,12 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
          counts.peerBaRxRejectFilter == lastCompletions.peerBaRxRejectFilter &&
          counts.peerBaRxRejectResponder == lastCompletions.peerBaRxRejectResponder &&
          counts.peerBaRxAwayDeclines == lastCompletions.peerBaRxAwayDeclines &&
+         counts.peerReorderDrops == lastCompletions.peerReorderDrops &&
+         counts.peerReorderTimeouts == lastCompletions.peerReorderTimeouts &&
+         counts.offchanRxBa == lastCompletions.offchanRxBa &&
+         counts.offchanNormalSwitch == lastCompletions.offchanNormalSwitch &&
+         counts.rxBaDiag == lastCompletions.rxBaDiag &&
+         counts.baTrace == lastCompletions.baTrace &&
          counts.bssHeReady == lastCompletions.bssHeReady &&
          counts.peerHeSeen == lastCompletions.peerHeSeen &&
          counts.peerHeActive == lastCompletions.peerHeActive &&
@@ -1528,6 +1562,10 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     setProperty("MtkAwdlPeerTxRawLastPid", counts.peerTxStatus.lastRawPid, 32);
     setProperty("MtkAwdlPeerAggTxSent", counts.peerAggTxSent, 32);
     setProperty("MtkAwdlPeerAggTxFailed", counts.peerAggTxFailed, 32);
+    setProperty("MtkAwdlPeerAggTxAway", counts.peerAggTxAway, 32);
+    setProperty("MtkAwdlPeerAggTxHome", counts.peerAggTxHome, 32);
+    setProperty("MtkAwdlPeerNonAggTxSent", counts.peerNonAggTxSent, 32);
+    setProperty("MtkAwdlPeerNonAggTxFailed", counts.peerNonAggTxFailed, 32);
     setProperty("MtkAwdlPeerAggLastStatus", counts.peerAggLastStatus, 32);
     setProperty("MtkAwdlBgScanDeferred", counts.bgScanDeferred, 32);
     setProperty("MtkAwdlBssHeReady", counts.bssHeReady);
@@ -1546,10 +1584,26 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     setProperty("MtkAwdlPeerBaRxRejectFilter", counts.peerBaRxRejectFilter, 32);
     setProperty("MtkAwdlPeerBaRxRejectResponder", counts.peerBaRxRejectResponder, 32);
     setProperty("MtkAwdlPeerBaRxAwayDeclines", counts.peerBaRxAwayDeclines, 32);
+    setProperty("MtkAwdlOffchanRxBa", counts.offchanRxBa);
+    setProperty("MtkAwdlOffchanNormalSwitch", counts.offchanNormalSwitch);
+    setProperty("MtkAwdlPeerReorderDrops", counts.peerReorderDrops, 32);
+    setProperty("MtkAwdlPeerReorderTimeouts", counts.peerReorderTimeouts, 32);
+    {
+        char rxBaSummary[192];
+        const auto &d = counts.rxBaDiag;
+        snprintf(rxBaSummary, sizeof(rxBaSummary),
+            "qos=%u nonqos=%u amsdu=%u bar=%u in=%u ooo=%u old=%u dup=%u to=%u sn=%u head=%u q=%u",
+            d.rxQos, d.rxNonQos, d.rxAmsdu, d.rxBar, d.inOrder, d.outOfOrder,
+            d.dropOld, d.dropDup, d.timeouts, unsigned(d.lastSn), unsigned(d.head), unsigned(d.queued));
+        setProperty("MtkAwdlRxBaStats", rxBaSummary);
+    }
+    if (counts.baTrace.gen != lastCompletions.baTrace.gen || !lastCompletions.baTrace.gen)
+        setProperty("MtkAwdlBaTrace", counts.baTrace.text);
     setProperty("MtkAwdlIPv6FirmwareFailed", counts.dataFailed, 32);
     setProperty("MtkAwdlTxRateIdx", counts.txRateIdx, 32);
     setProperty("MtkAwdlPeerWcid", counts.peerWcid, 32);
     setProperty("MtkAwdlPeerWcidActive", counts.peerWcidActive);
+    setProperty("MtkAwdlPeerChannel", counts.peerChannel, 32);
     setProperty("MtkAwdlPeerWcidErrors", counts.peerWcidErrors, 32);
     setProperty("MtkAwdlPeerWcidLastError", UInt64(counts.peerWcidLastError), 64);
     setProperty("MtkAwdlPeerWcidFailStep", counts.peerWcidFailStep, 32);
@@ -1563,6 +1617,8 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     setProperty("MtkAwdlPeerBaReqFailed", counts.peerBaReqFailed, 32);
     setProperty("MtkAwdlPeerBaRxAny", counts.peerBaRxAny, 32);
     setProperty("MtkAwdlPeerBaRxRespSent", counts.peerBaRxRespSent, 32);
+    setProperty("MtkAwdlPeerBaRxRespAcked", counts.peerBaRxRespAcked, 32);
+    setProperty("MtkAwdlPeerBaRxRespFailed", counts.peerBaRxRespFailed, 32);
     setProperty("MtkAwdlPeerBaRxReq", counts.peerBaRxReq, 32);
     setProperty("MtkAwdlPeerTxSampleBw", counts.peerTxStatus.bw, 32);
     setProperty("MtkAwdlPeerTxSampleRate", counts.peerTxStatus.rate, 32);
@@ -1869,7 +1925,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
     }
     if (accepted) {
         self->dataOffered += accepted;
-        if (self->dataOffered <= 4 || (self->dataOffered / 512 != (self->dataOffered - accepted) / 512))
+        if (self->dataOffered <= 4 || (self->dataOffered / 64 != (self->dataOffered - accepted) / 64))
             self->setProperty("MtkAwdlIPv6SkywalkAccepted", self->dataOffered, 32);
         if (!self->dataPumping && self->activeChannel && self->dataQueued && !self->dataPause.paused) {
             if (auto *controller = OSDynamicCast(AirportItlwm, self->getProvider())) {
@@ -2006,20 +2062,29 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     if (holdHead()) return;
     urgentChannel = 0;
     urgentUntil = 0;
-    if (const auto *destination = queuedUnicastPeer())
-        bindTimingPeer(destination, now);
+    if (!visiting) {
+        if (const auto *destination = queuedUnicastPeer())
+            bindTimingPeer(destination, now);
+    }
     if (haveCounts && counts.peerWcidActive)
         dataActivity.note(counts.peerMac, counts.peerLastDataAckUS);
     uint32_t inFlight = haveCounts ? counts.dataInFlight : 0;
     const uint8_t rateIdx = haveCounts ? counts.txRateIdx : 0;
-    const bool wideBa = !visiting && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
+    const bool peerOnActiveChannel = haveCounts && counts.peerWcidActive &&
+        counts.peerChannel == activeChannel;
+    const bool activeBa = peerOnActiveChannel &&
+        counts.peerBaState == MtkAwdl::PeerBaState::Active &&
+        (!counts.peerFixedBa || rateIdx >= 6);
+    const bool wideBa = !visiting && activeBa &&
         (!counts.peerFixedBa || rateIdx >= 7) && counts.peerBw > 20;
     const bool fast80Ba = wideBa && counts.peerBw == 80 && !counts.peerFixedBa;
-    const bool amsdu80Ba = fast80Ba && counts.peerBaAmsdu;
-    const uint64_t estPktUS = amsdu80Ba ? 14ULL : fast80Ba ? 15ULL : wideBa ? (counts.peerBw == 80 ? 180ULL : 250ULL) : (rateIdx == 0) ? 2500ULL :
-        (rateIdx <= 2) ? 1200ULL : (rateIdx <= 5) ? 600ULL : 350ULL;
+    const bool amsduBa = activeBa && counts.peerBaAmsdu && !counts.peerFixedBa;
+    const uint64_t estPktUS = fast80Ba ? (amsduBa ? 14ULL : 15ULL) :
+        wideBa ? (counts.peerBw == 80 ? 180ULL : 120ULL) :
+        activeBa ? (amsduBa ? 55ULL : 75ULL) :
+        (rateIdx == 0) ? 2500ULL : (rateIdx <= 2) ? 1200ULL : (rateIdx <= 5) ? 600ULL : 350ULL;
     const uint32_t maxInFlight = (rateIdx >= 6) ? 16u : 8u;
-    const uint64_t baseEarlyUS = amsdu80Ba ? 1800ULL : fast80Ba ? 1200ULL : 6000ULL;
+    const uint64_t baseEarlyUS = fast80Ba ? (amsduBa ? 1800ULL : 1200ULL) : 6000ULL;
     const uint64_t resumeLateUS = fast80Ba ? 600ULL : kDataResumeLateUS;
 
     constexpr uint8_t zero[6] = {};
@@ -2046,23 +2111,44 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool probingAfterPause = dataPause.probeAfterTimeout(wantPause, now);
     const bool unknownTiming = !visiting && !timingActive && memcmp(timingPeer, zero, sizeof(timingPeer)) != 0;
     const uint64_t usUntilAway = timingActive && !probingAfterPause ? peerSchedule.usUntilAway(now) : UINT64_MAX;
-    const bool peerPresent = timingActive ?
-        (!wantPause && peerSchedule.presentInEntry(peerSchedule.eawAt(now, nullptr))) :
-        (haveCounts && counts.peerWcidActive && counts.peerLastDataAckUS &&
-         now >= counts.peerLastDataAckUS && now - counts.peerLastDataAckUS <= 20000ULL);
-    const bool baWindow = MtkAwdl::baRequestWindow(peerPresent, now, dataProbe.lastRxUS);
+    uint64_t awayHeardUS = 0;
+    if (visiting && peerOnActiveChannel) {
+        if (counts.awayAck.matches(counts.peerMac, activeChannel))
+            awayHeardUS = counts.awayAck.timeUS;
+        if (counts.peerLastDataAckUS > awayHeardUS)
+            awayHeardUS = counts.peerLastDataAckUS;
+        for (const auto &entry : observedPeers) {
+            if (!entry.frames || entry.channel != activeChannel ||
+                memcmp(entry.address, counts.peerMac, sizeof(counts.peerMac)))
+                continue;
+            const uint64_t heard = entry.lastFrameUS > entry.lastDataRxUS ?
+                entry.lastFrameUS : entry.lastDataRxUS;
+            if (heard > awayHeardUS)
+                awayHeardUS = heard;
+        }
+    }
+    const bool peerPresent = visiting ?
+        (haveCounts && counts.visitTxUntil > now + 5000ULL) :
+        timingActive ?
+            (!wantPause && peerSchedule.presentInEntry(peerSchedule.eawAt(now, nullptr))) :
+            (peerOnActiveChannel && counts.peerLastDataAckUS &&
+             now >= counts.peerLastDataAckUS && now - counts.peerLastDataAckUS <= 20000ULL);
+    const bool baWindow = MtkAwdl::baRequestWindow(peerPresent, now,
+        visiting ? awayHeardUS : dataProbe.lastRxUS);
     const uint64_t address = __atomic_load_n(&requestedMac, __ATOMIC_RELAXED);
     const bool probeCanRefill = haveCounts && dataProbe.canRefill(now);
-    const unsigned budget = amsdu80Ba ? 256u : fast80Ba ? 128u : 48u;
+    const unsigned budget = fast80Ba ? (amsduBa ? 256u : 128u) :
+        activeBa ? (amsduBa ? 96u : 64u) : 48u;
     unsigned processed = 0;
     MtkAwdl::DataTxBatch batch;
     while (dataQueued && processed++ < budget) {
-        if (visiting && clockUS() >= counts.visitTxUntil)
+        const uint64_t loopNow = clockUS();
+        if (visiting && loopNow >= counts.visitTxUntil)
             break;
         if (usUntilAway != UINT64_MAX &&
             usUntilAway <= baseEarlyUS + uint64_t(inFlight + 1) * estPktUS)
             break;
-        if (autoTimingAllowed()) {
+        if (!visiting && autoTimingAllowed()) {
             const auto *destination = queuedUnicastPeer();
             if (destination && memcmp(destination, timingPeer, 6))
                 break;  // Rebind and recalculate the window at the next pump.
@@ -2075,20 +2161,26 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         const bool probing = probingAfterPause || (unknownTiming && !matchedHold && !dataActivity.recent(ethernet, now));
         if (probing && !probeCanRefill)
             break;
-        const bool dedicated = !visiting && !group && haveCounts && counts.peerWcidActive &&
+        const bool dedicated = !group && peerOnActiveChannel &&
             !memcmp(ethernet, counts.peerMac, sizeof(counts.peerMac));
         const bool qos = dedicated && counts.peerBaState != MtkAwdl::PeerBaState::Requested &&
             counts.peerBaState != MtkAwdl::PeerBaState::Failed;
-        const bool baEligible = dedicated && baWindow && !memcmp(ethernet, timingPeer, sizeof(timingPeer));
+        const bool baEligible = dedicated && baWindow &&
+            (visiting || !memcmp(ethernet, timingPeer, sizeof(timingPeer)));
         const auto kind = group ? MtkAwdl::TxKind::GroupData :
             baEligible ? MtkAwdl::TxKind::DataBaEligible : MtkAwdl::TxKind::Data;
         const bool aggregate = qos && counts.peerBaState == MtkAwdl::PeerBaState::Active &&
             (!counts.peerFixedBa || rateIdx >= 6);
-        const auto maxAggregateInFlight = amsdu80Ba ?
-            min(256u, unsigned(counts.peerBaWinSize) * 4u) :
-            fast80Ba ?
-            min(128u, unsigned(counts.peerBaWinSize) * 2u) :
-            min(32u, unsigned(counts.peerBaWinSize));
+        const unsigned baseAggWindow = fast80Ba ?
+            (amsduBa ? min(256u, unsigned(counts.peerBaWinSize) * 4u) :
+                       min(128u, unsigned(counts.peerBaWinSize) * 2u)) :
+            wideBa ?
+                (amsduBa ? min(128u, unsigned(counts.peerBaWinSize) * 2u) :
+                           min(64u, unsigned(counts.peerBaWinSize))) :
+                (amsduBa ? min(96u, unsigned(counts.peerBaWinSize) * 2u) :
+                           min(48u, unsigned(counts.peerBaWinSize)));
+        const unsigned maxAggregateInFlight = (visiting && counts.visitTxUntil <= loopNow + 10000ULL) ?
+            min(16u, baseAggWindow) : baseAggWindow;
         const auto inFlightLimit = probing ? ItlAWDL::PeerDataProbe::maxInFlight :
             (aggregate ? maxAggregateInFlight : maxInFlight);
         if (haveCounts && inFlight >= inFlightLimit)
@@ -2120,7 +2212,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             ++dataTxQueued;
             ++inFlight;
             dataAckQueued += !group;
-            if (dataTxQueued <= 8 || !(dataTxQueued % 512)) {
+            if (dataTxQueued <= 8 || !(dataTxQueued % 64)) {
                 setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
                 setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
             }
@@ -2209,12 +2301,14 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch)
         ++dataRxMulticast;
     else
         ++dataRxUnicast;
-    if (seen <= 8 || !(seen % 512)) {
+    if (seen <= 8 || !(seen % 64)) {
         setProperty("MtkAwdlIPv6RadioRx", seen, 32);
         setProperty("MtkAwdlRxDataUnicast", dataRxUnicast, 32);
         setProperty("MtkAwdlRxDataMulticast", dataRxMulticast, 32);
     }
-    if (!ipv6Enabled || !activeChannel || channel != activeChannel)
+    const bool validRxChannel = channel && (channel == activeChannel || channel == infraChannel ||
+        (lastCompletions.offchan && MtkAwdl::visitSocialChannel(channel, lastCompletions.offchan2g)));
+    if (!ipv6Enabled || !validRxChannel)
         return;
 
     // MT7922 strips FCS in hardware; avoid running bit-by-bit CRC-32 on every RX data packet.
@@ -2239,7 +2333,7 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch)
 
     const bool fromTimingPeer = !memcmp(view.source, timingPeer, sizeof(timingPeer));
     const auto rxUS = clockUS();
-    if (fromTimingPeer)
+    if (fromTimingPeer && channel == activeChannel)
         dataProbe.lastRxUS = rxUS;
     if (!(destination[0] & 1)) {
         const bool wasRecent = dataActivity.recent(view.source, rxUS);

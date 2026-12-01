@@ -160,23 +160,27 @@ struct RxReorder {
         contiguous(now, deliver);
     }
 
+    enum class ReceiveOutcome : uint8_t { InOrder, Buffered, DropOld, DropDup };
+
     template <typename Deliver, typename Discard>
-    void receive(Packet packet, uint16_t sn, uint64_t now, Deliver deliver, Discard discard) {
+    ReceiveOutcome receive(Packet packet, uint16_t sn, uint64_t now, Deliver deliver, Discard discard) {
         const auto delta = distance(sn, head);
         if (!window || delta >= 2048) {
             discard(packet);
-            return;
+            return ReceiveOutcome::DropOld;
         }
         if (delta >= window)
             advance((sn - window + 1) & 0xfff, deliver);
         auto &entry = frames[sn % baWindow];
         if (entry) {
             discard(packet);
-            return;
+            return ReceiveOutcome::DropDup;
         }
+        const bool inOrder = sn == head;
         entry = packet;
         ++queued;
         contiguous(now, deliver);
+        return inOrder ? ReceiveOutcome::InOrder : ReceiveOutcome::Buffered;
     }
 
     template <typename Deliver>
@@ -187,9 +191,12 @@ struct RxReorder {
     }
 
     template <typename Deliver>
-    void expire(uint64_t now, Deliver deliver) {
-        if (gapSince && now >= gapSince && now - gapSince >= gapTimeoutUS)
+    bool expire(uint64_t now, Deliver deliver) {
+        if (gapSince && now >= gapSince && now - gapSince >= gapTimeoutUS) {
             finish(deliver);
+            return true;
+        }
+        return false;
     }
 
     template <typename Discard>

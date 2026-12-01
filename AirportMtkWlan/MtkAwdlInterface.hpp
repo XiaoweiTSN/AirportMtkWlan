@@ -194,6 +194,10 @@ private:
     uint32_t dataRxParseFail = 0;
     uint32_t dataRxDelivered = 0;
     uint32_t dataRxDeliveredUnicast = 0;
+    uint32_t publishedDataRxSeen = 0;
+    uint32_t publishedDataRxDelivered = 0;
+    uint32_t publishedDataOffered = 0;
+    uint32_t publishedDataTxQueued = 0;
     uint64_t lastInterfaceStatsSyncUS = 0;
     uint64_t reportedTxUnicast = 0;
     uint64_t reportedTxMulticast = 0;

@@ -107,7 +107,13 @@ int mwx_send_null_pm(mwx_softc *sc, int pm) {
     ++sim.nulls[pm];
     return 0;
 }
-void tsleep_nsec(void *ident, int, const char *, uint64_t ns) {
+void tsleep_nsec(void *ident, int, const char *wmesg, uint64_t ns) {
+    if (!strcmp(wmesg, "mwxpeer")) {
+        auto *busy = static_cast<bool *>(ident);
+        sim.now += ns / 1000;
+        *busy = false;
+        return;
+    }
     auto *v = static_cast<MwxOffchannel::State *>(ident);
     if (sim.preempt && v->phase == Phase::Away) { v->cancelled = true; sim.now += 100; }
     else sim.now += ns / 1000;
@@ -127,6 +133,8 @@ void ifq_set_oactive(int *q) { *q = 1; }
 void ifq_clr_oactive(int *q) { *q = 0; }
 void mwx_start(If *ifp) { assert(!ifp->if_snd); ++sim.resumes; }
 void wakeup(void *) {}
+static unsigned awayPeerServices;
+static void mwx_offchan_service_awdl_peer(mwx_softc *) { ++awayPeerServices; }
 void mtkAwdlChannelChanged(void *sc) {
     auto &s = *static_cast<mwx_softc *>(sc);
     assert(s.sc_ic.ic_if.if_snd == (s.sc_offchan.phase != Phase::Home));
@@ -566,4 +574,29 @@ int main() {
     assert(sim.now == 1001014 && cancel.sc_offchan.returns == 1);
     sim = {}; mwx_softc shortRun; visit(shortRun,149,25000);
     assert(sim.now == 1025457);
+    sim = {}; mwx_softc peerBusy;
+    peerBusy.sc_awdl_peer_busy = true;
+    const auto beforeServices = awayPeerServices;
+    visit(peerBusy,149,25000);
+    assert(awayPeerServices > beforeServices);
+    assert(!peerBusy.sc_awdl_peer_busy && peerBusy.sc_offchan.returns == 1 && sim.now == 1026457);
+    // Inline peer/BA MCU work sets sc_awdl_peer_busy during Phase::Away; allowPeerBusy keeps visits alive
+    // while Home/Entering still wait for peer MCU commands to finish.
+    sim = {}; mwx_softc awayBusy;
+    awayBusy.sc_awdl_peer_busy = true;
+    MwxOffchannel::Visit dummyVisit{};
+    assert(!mwx_offchan_due(&awayBusy, dummyVisit));
+    assert(!mwx_offchan_ready(&awayBusy));
+    assert(mwx_offchan_ready(&awayBusy, true));
+    awayBusy.sc_awdl_want_dev = false;
+    assert(!mwx_offchan_ready(&awayBusy, true));
+
+    // When normalSwitch is enabled, off-channel visits use CH_SWITCH_NORMAL (0)
+    // instead of CH_SWITCH_SCAN_BYPASS_DPD (9) so firmware keeps normal BA state.
+    sim = {}; mwx_softc normalSw;
+    normalSw.sc_offchan.normalSwitch = true;
+    visit(normalSw, 149);
+    assert(sim.commands.size() == 2);
+    assert(sim.commands[0].cmd == MCU_EXT_CMD_CHANNEL_SWITCH && sim.commands[0].bytes[5] == CH_SWITCH_NORMAL);
+    assert(sim.commands[1].cmd == MCU_EXT_CMD_CHANNEL_SWITCH && sim.commands[1].bytes[5] == CH_SWITCH_NORMAL);
 }

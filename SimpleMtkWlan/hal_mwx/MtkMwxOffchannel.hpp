@@ -29,7 +29,7 @@ struct Visit {
 
 struct State {
     Phase phase;
-    bool enabled, syncEnabled, twoGHz, openUnicast, paused, cancelled, dwellTuned, homeTuned;
+    bool enabled, syncEnabled, twoGHz, openUnicast, normalSwitch, paused, cancelled, dwellTuned, homeTuned;
     uint8_t urgentChannel, lastAwayChannel;
     uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn;
     uint32_t managementVisit, awayMgmtInFlight;
@@ -201,8 +201,12 @@ struct State {
                 const uint64_t dwellEnd = awaySince + uint64_t(visitDwellMs) * 1000;
                 if (dwellEnd < visitEnd) visitEnd = dwellEnd;
                 radio.changed();
-                while (!cancelled && radio.now() < visitEnd)
+                while (!cancelled && radio.now() < visitEnd) {
+                    radio.servicePeer();
+                    if (cancelled || radio.now() >= visitEnd) break;
                     radio.sleepUntil(visitEnd);
+                }
+                radio.waitPeerIdle();
             }
             // A timed-out switch may still complete in firmware. Restore home even then.
             phase = Phase::Leaving;

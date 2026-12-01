@@ -16,7 +16,9 @@
 #define htole32(x) uint32_t(x)
 #include "if_mwxreg.h"
 #include "MtkMwxAwdlPeer.hpp"
+#include "MtkMwxOffchannel.hpp"
 #include <HAL/MtkAwdlAnnouncement.hpp>
+using MwxOffchannel::Phase;
 
 using IOReturn = int;
 using OSObject = void;
@@ -52,7 +54,15 @@ struct mwx_softc {
     bool sc_awdl_peer_quarantined = false, sc_awdl_peer_busy = false;
     unsigned sc_ns_state = 4, sc_flags = 0;
     uint8_t sc_awdl_mac[6]{};
-    int sc_nswq = 0, sc_awdl_peer_task = 0;
+    int sc_nswq = 0, sc_awdl_peer_task = 0, sc_awdl_ba_task = 0;
+    bool sc_awdl_tx_amsdu = false;
+    MwxOffchannel::State sc_offchan{};
+    struct {
+        MtkAwdl::BaRequest request;
+        uint8_t mac[6];
+        uint8_t channel;
+        bool valid;
+    } sc_awdl_pending_rx_ba{};
     struct { unsigned ic_state = 4, ic_caps = 0; struct { uint16_t tx_mcs_80 = 0xfffa; } ic_he_mcs_nss_supp; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
     struct { uint8_t num_streams = 2, antenna_mask = 3; } sc_capa;
     struct { uint8_t wmm_idx = 0; } sc_vif;
@@ -250,7 +260,58 @@ static void testBssHeTimeout() {
     }
 }
 
+static void testOffchannelPeerInstallAndPendingRxBa() {
+    using namespace MwxAwdlPeer;
+    Loop loop; InterruptHandle ih{&loop};
+    mwx_softc sc{}; Controller ctl;
+    sc.sc_ih = &ih; sc.sc_awdl_controller = &ctl;
+    sc.sc_awdl_tx_channel = 157;
+    sc.sc_awdl_width = {CMD_CBW_80MHZ, 155};
+    sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.away = 149;
+    now = 10000;
+    sc.sc_offchan.visitEnd = now + 80000;
+    sc.sc_awdl_peer_requested_channel = 149;
+    sc.sc_awdl_pending_rx_ba = {{7, 0, 42, 64, true, false}, {}, 149, true};
+    memcpy(sc.sc_awdl_pending_rx_ba.mac, sc.sc_awdl_peer_requested, 6);
+    failAt = rejectAt = sent = 0; requests.clear();
+    mwx_awdl_peer_task(&sc);
+    assert(sc.sc_awdl_peer.active && sc.sc_awdl_peer.channel == 149);
+    assert(sc.sc_awdl_peer.width.code == CMD_CBW_20MHZ && sc.sc_awdl_peer.width.mhz() == 20);
+    assert(sc.sc_awdl_completions.peerBw == 20);
+    assert(!sc.sc_awdl_pending_rx_ba.valid);
+    assert(sc.sc_awdl_peer.rxBa[0].pending && sc.sc_awdl_peer.rxBa[0].pendingRequest.ssn == 42);
+    assert(sc.sc_awdl_ba_task == 0 && !resets && !ctl.count);
+
+    // Same peer first installed at 80 MHz on home 157 with HE requested and active TX BA narrows in-place
+    // to 20 MHz on away 149 without tearing down WCID 14, emitting HE commands, or dropping TX BA.
+    mwx_softc dual{}; dual.sc_ih = &ih; dual.sc_awdl_controller = &ctl;
+    dual.sc_ic.ic_caps = IEEE80211_C_HE; dual.sc_awdl_he.configure(true, true);
+    dual.sc_awdl_tx_channel = 157;
+    dual.sc_awdl_width = {CMD_CBW_80MHZ, 155};
+    dual.sc_offchan.enabled = true;
+    dual.sc_offchan.phase = Phase::Home;
+    dual.sc_awdl_peer_requested_channel = 157;
+    sent = 0; requests.clear();
+    mwx_awdl_peer_task(&dual);
+    assert(dual.sc_awdl_peer.active && dual.sc_awdl_peer.width.code == CMD_CBW_80MHZ && dual.sc_awdl_he.requested);
+    dual.sc_awdl_peer.ba.state = MtkAwdl::PeerBaState::Active;
+    dual.sc_offchan.phase = Phase::Away;
+    dual.sc_offchan.away = 149;
+    dual.sc_offchan.visitEnd = now + 80000;
+    dual.sc_awdl_peer_requested_channel = 149;
+    const unsigned beforeNarrow = sent;
+    mwx_awdl_peer_task(&dual);
+    assert(sent == beforeNarrow + 2);  // Only rlm + sta-associate, no teardown or HE commands!
+    assert(!dual.sc_awdl_he.requested && !dual.sc_awdl_he.ready && !dual.sc_awdl_he.active);
+    assert(dual.sc_awdl_peer.active && dual.sc_awdl_peer.channel == 149 &&
+           dual.sc_awdl_peer.width.code == CMD_CBW_20MHZ && dual.sc_awdl_peer.ba.active());
+    assert(dual.sc_awdl_peer.usableOnChannel(dual.sc_awdl_peer.mac, 149, true));
+    assert(dual.sc_awdl_peer.usableOnChannel(dual.sc_awdl_peer.mac, 157, true));
+}
+
 int main() {
+    testOffchannelPeerInstallAndPendingRxBa();
     testBssHeTimeout();
     testHeTransactions();
     testLateHeAdvertisement();

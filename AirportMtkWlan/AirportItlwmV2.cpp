@@ -93,6 +93,15 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
         } else if (strcmp(key, "offchan_rx_open") == 0) {
             ok = readAwdlTuneBool(val, req.offchanRxOpen);
             req.setOffchanRxOpen = true;
+        } else if (strcmp(key, "offchan_normal_switch") == 0) {
+            ok = readAwdlTuneBool(val, req.offchanNormalSwitch);
+            req.setOffchanNormalSwitch = true;
+        } else if (strcmp(key, "offchan_rx_ba") == 0) {
+            ok = readAwdlTuneBool(val, req.offchanRxBa);
+            req.setOffchanRxBa = true;
+        } else if (strcmp(key, "tx_ba") == 0) {
+            ok = readAwdlTuneBool(val, req.txBa);
+            req.setTxBa = true;
         } else if (strcmp(key, "offchan_2g") == 0) {
             ok = readAwdlTuneBool(val, req.offchan2g);
             req.setOffchan2g = true;
@@ -188,9 +197,9 @@ static bool parseAwdlTuneDict(OSDictionary *tuneDict, MtkAwdl::PeerTuneRequest &
             return false;
         req.setWtblPatch = true;
     }
-    const bool hasConfigChange = req.setFixedBa || req.setMaxBw || req.setCapMask ||
+    const bool hasConfigChange = req.setTxAmsdu || req.setFixedBa || req.setMaxBw || req.setCapMask ||
         req.setMatchingSco || req.setTwoStage || req.setBssConnected ||
-        req.setApRole || req.setRaFixed;
+        req.setApRole || req.setRaFixed || req.setOffchanRxBa || req.setTxBa;
     if (req.setWtblPatch && (hasConfigChange || req.setHe || req.tunesVisits()))
         return false;
     if (!hasConfigChange && (req.dumpWtbl || req.setWtblPatch) && !setResetStats)
@@ -234,17 +243,18 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                 return result;
             MtkAwdl::AnnouncementCompletions counts;
             if (self->fHalService->readAwdlAnnouncementCompletions(counts)) {
-                char summary[352];
+                char summary[416];
                 snprintf(summary, sizeof(summary),
-                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u amsdu=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u offchan_rx_open=%u",
+                    "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u amsdu=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u offchan_rx_open=%u offchan_normal_sw=%u offchan_rx_ba=%u tx_ba=%u",
                     counts.peerTuneGen, unsigned(counts.peerFixedBa), unsigned(counts.peerMaxBw),
                     unsigned(counts.peerBw), unsigned(counts.peerCapMask),
                     unsigned(counts.peerMatchingSco), unsigned(counts.peerTwoStage),
                     unsigned(counts.peerBssConnected), unsigned(counts.peerApRole),
-                    unsigned(counts.peerRaFixed), unsigned(counts.heEnabled),
-                    unsigned(counts.peerTxAmsdu),
+                    unsigned(counts.peerRaFixed), unsigned(counts.heEnabled), unsigned(counts.peerTxAmsdu),
                     unsigned(counts.offchan), unsigned(counts.offchan2g), counts.dwellMs, counts.homeMs,
-                    unsigned(counts.offchanRxOpen));
+                    unsigned(counts.offchanRxOpen), unsigned(counts.offchanNormalSwitch),
+                    unsigned(counts.offchanRxBa),
+                    unsigned(counts.peerBaState != MtkAwdl::PeerBaState::Disabled));
                 self->setProperty("MtkAwdlTuneApplied", summary);
             }
             MtkAwdl::WtblDiag diag;

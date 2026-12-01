@@ -156,10 +156,90 @@ struct PeerTxStatus {
 constexpr unsigned awdlPeerObservationLimit = 8;
 using UnicastAcks = DataPeerActivity<awdlPeerObservationLimit>;
 
+struct RxBaDiag {
+    uint32_t rxQos = 0;
+    uint32_t rxNonQos = 0;
+    uint32_t rxAmsdu = 0;
+    uint32_t rxBar = 0;
+    uint32_t inOrder = 0;
+    uint32_t outOfOrder = 0;
+    uint32_t dropOld = 0;
+    uint32_t dropDup = 0;
+    uint32_t timeouts = 0;
+    uint16_t lastSn = 0;
+    uint16_t head = 0;
+    uint16_t queued = 0;
+
+    bool operator==(const RxBaDiag &o) const {
+        return rxQos == o.rxQos && rxNonQos == o.rxNonQos && rxAmsdu == o.rxAmsdu &&
+            rxBar == o.rxBar && inOrder == o.inOrder && outOfOrder == o.outOfOrder &&
+            dropOld == o.dropOld && dropDup == o.dropDup && timeouts == o.timeouts &&
+            lastSn == o.lastSn && head == o.head && queued == o.queued;
+    }
+};
+
+struct BaTrace {
+    static constexpr size_t capacity = 384;
+    uint32_t gen = 0;
+    char text[capacity] = {};
+
+    static char *putStr(char *p, char *end, const char *s) {
+        while (*s && p < end) *p++ = *s++;
+        return p;
+    }
+    static char *putU32(char *p, char *end, uint32_t v) {
+        char tmp[12];
+        unsigned n = 0;
+        do { tmp[n++] = char('0' + (v % 10)); v /= 10; } while (v && n < sizeof(tmp));
+        while (n && p < end) *p++ = tmp[--n];
+        return p;
+    }
+    void append(const char *entry) {
+        if (!entry || !entry[0]) return;
+        const size_t entryLen = strlen(entry);
+        if (entryLen >= capacity) return;
+        size_t curLen = strlen(text);
+        while (curLen && curLen + 2 + entryLen >= capacity) {
+            size_t sep = curLen;
+            for (size_t i = 0; i + 1 < curLen; ++i) {
+                if (text[i] == ';' && text[i + 1] == ' ') { sep = i; break; }
+            }
+            if (sep >= curLen) {
+                text[0] = '\0';
+                curLen = 0;
+                break;
+            }
+            const size_t shift = sep + 2;
+            memmove(text, text + shift, curLen - shift + 1);
+            curLen -= shift;
+        }
+        if (curLen) {
+            memcpy(text + curLen, "; ", 2);
+            curLen += 2;
+        }
+        memcpy(text + curLen, entry, entryLen + 1);
+        ++gen;
+    }
+    void log(uint64_t nowUS, const char *tag, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0) {
+        char buf[48];
+        char *p = buf, *end = buf + sizeof(buf) - 1;
+        p = putU32(p, end, uint32_t((nowUS / 1000) % 100000));
+        p = putStr(p, end, ":");
+        p = putStr(p, end, tag);
+        if (a || b || c || d) { p = putStr(p, end, " "); p = putU32(p, end, a); }
+        if (b || c || d) { p = putStr(p, end, "/"); p = putU32(p, end, b); }
+        if (c || d) { p = putStr(p, end, "/"); p = putU32(p, end, c); }
+        if (d) { p = putStr(p, end, "/"); p = putU32(p, end, d); }
+        *p = '\0';
+        append(buf);
+    }
+    bool operator==(const BaTrace &o) const { return gen == o.gen; }
+};
+
 struct AnnouncementCompletions {
     VisitTraffic awayAck{};
     uint64_t visitTxUntil = 0;
-    bool offchan = false, offchan2g = false, offchanRxOpen = false, visitsAvailable = false;
+    bool offchan = false, offchan2g = false, offchanRxOpen = false, offchanRxBa = false, offchanNormalSwitch = false, visitsAvailable = false;
     uint16_t dwellMs = 0, homeMs = 0;
     uint32_t sent = 0;
     uint32_t failed = 0;
@@ -178,6 +258,10 @@ struct AnnouncementCompletions {
     uint32_t peerTxSampleRequests = 0;
     uint32_t peerAggTxSent = 0;
     uint32_t peerAggTxFailed = 0;
+    uint32_t peerAggTxAway = 0;
+    uint32_t peerAggTxHome = 0;
+    uint32_t peerNonAggTxSent = 0;
+    uint32_t peerNonAggTxFailed = 0;
     uint8_t peerAggLastStatus = 0;
     uint32_t bgScanDeferred = 0;
     uint8_t peerWtblProfile = 0;
@@ -199,10 +283,13 @@ struct AnnouncementCompletions {
     PeerTxStatus peerTxStatus;
     uint16_t peerWcid = 0;
     bool peerWcidActive = false;
+    uint8_t peerChannel = 0;
     uint64_t peerLastDataAckUS = 0;
     uint8_t peerMac[6] = {};
     PeerBaState peerBaState = PeerBaState::Idle;
     uint16_t peerBaWinSize = 0;
+    bool peerTxAmsdu = false;
+    bool peerBaAmsdu = false;
     uint32_t peerBaReqSent = 0;
     uint32_t peerBaReqAcked = 0;
     uint32_t peerBaReqFailed = 0;
@@ -214,10 +301,14 @@ struct AnnouncementCompletions {
     uint32_t peerBaRxOtherTid = 0;
     bool peerRxBaEnabled = true;
     uint32_t peerBaRxRespSent = 0;
+    uint32_t peerBaRxRespAcked = 0;
+    uint32_t peerBaRxRespFailed = 0;
     uint32_t peerBaRxRejected = 0;
     uint32_t peerBaRxRejectFilter = 0;
     uint32_t peerBaRxRejectResponder = 0;
     uint32_t peerBaRxAwayDeclines = 0;
+    uint32_t peerReorderDrops = 0;
+    uint32_t peerReorderTimeouts = 0;
     uint32_t peerBaRxLastStatus = 0;
     uint32_t peerBaRespOk = 0;
     uint32_t peerBaDelba = 0;
@@ -226,15 +317,18 @@ struct AnnouncementCompletions {
     uint32_t peerWcidErrors = 0;
     uint32_t peerWcidLastError = 0;
     uint8_t peerWcidFailStep = 0;
-    bool peerTxAmsdu = false;
-    bool peerBaAmsdu = false;
+    RxBaDiag rxBaDiag;
+    BaTrace baTrace;
 };
 
 struct PeerTuneRequest {
     bool setOffchan = false, offchan = false, setOffchan2g = false, offchan2g = false;
     uint16_t dwellMs = 0, homeMs = 0;
     bool setOffchanRxOpen = false, offchanRxOpen = false;
-    bool tunesVisits() const { return setOffchan || setOffchan2g || setOffchanRxOpen || dwellMs || homeMs; }
+    bool setOffchanNormalSwitch = false, offchanNormalSwitch = true;
+    bool setOffchanRxBa = false, offchanRxBa = false;
+    bool setTxBa = false, txBa = true;
+    bool tunesVisits() const { return setOffchan || setOffchan2g || setOffchanRxOpen || setOffchanNormalSwitch || dwellMs || homeMs; }
     bool setHe = false, he = false;
     bool setTxAmsdu = false, txAmsdu = false;
     bool setFixedBa = false;

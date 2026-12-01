@@ -15,12 +15,16 @@ struct AirportItlwm {
     MtkAwdl::AnnouncementCompletions counts{};
     uint8_t physical = 157;
     unsigned submitUS = 0, flushes = 0;
+    bool allowAwayQos = false;
     std::vector<uint8_t> sent;
+    std::vector<MtkAwdl::TxKind> kinds;
     bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &out) { out = counts; return true; }
     int transmitAwdlAnnouncement(const uint8_t *frame, size_t, MtkAwdl::TxKind kind, uint8_t channel, bool) {
-        if (physical == 149) assert(frame[0] == 0x08 && kind == MtkAwdl::TxKind::Data);
+        if (physical == 149 && !allowAwayQos) assert(frame[0] == 0x08 && kind == MtkAwdl::TxKind::Data);
+        if (physical == 149 && allowAwayQos) assert(frame[0] == 0x88);
         assert(channel == physical);
         sent.push_back(channel);
+        kinds.push_back(kind);
         nowUS += submitUS;
         return kIOReturnSuccess;
     }
@@ -144,4 +148,36 @@ int main() {
     iface.hear(0, 6, nowUS);
     assert(!MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, false, nowUS));
     assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, true, nowUS) == 6);
+
+    // Off-channel WCID 14 installed on channel 149 uses QoS + BA window (48, or 16 near visitTxUntil).
+    radio.allowAwayQos = true;
+    radio.submitUS = 0;
+    radio.counts.peerWcidActive = true;
+    radio.counts.peerChannel = 149;
+    radio.counts.peerBw = 20;
+    radio.counts.peerBaWinSize = 64;
+    radio.counts.peerBaState = MtkAwdl::PeerBaState::Idle;
+    radio.counts.peerLastDataAckUS = nowUS;
+    radio.counts.visitTxUntil = nowUS + 80000;
+    iface.hear(0, 149, nowUS);
+    move(149);
+    radio.kinds.clear();
+    iface.enqueue();
+    pump();
+    assert(!iface.dataQueued && radio.kinds.size() == 1 &&
+           radio.kinds.back() == MtkAwdl::TxKind::DataBaEligible);
+
+    radio.counts.peerBaState = MtkAwdl::PeerBaState::Active;
+    radio.counts.dataInFlight = 0;
+    const auto beforeBa = radio.sent.size();
+    for (unsigned i = 0; i < 50; ++i) iface.enqueue();
+    pump();
+    assert(radio.sent.size() == beforeBa + 48 && iface.dataQueued == 2);
+    // Taper in-flight limit to 16 in the final 10 ms before visitTxUntil.
+    iface.dataQueued = 0;
+    radio.counts.visitTxUntil = nowUS + 8000;
+    const auto beforeTaper = radio.sent.size();
+    for (unsigned i = 0; i < 20; ++i) iface.enqueue();
+    pump();
+    assert(radio.sent.size() == beforeTaper + 16 && iface.dataQueued == 4);
 }

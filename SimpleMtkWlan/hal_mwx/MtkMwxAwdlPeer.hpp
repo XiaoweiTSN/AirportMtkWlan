@@ -382,7 +382,7 @@ struct TxBa {
     static constexpr uint64_t retryUS = 500000;
     static constexpr uint64_t prepareUS = 30000;        // Drains up to 16 non-aggregated in-flight frames (~5-10 ms).
     static constexpr uint64_t prepareRetryUS = 150000;
-    static constexpr uint64_t commitUS = 50000;
+    static constexpr uint64_t commitUS = 250000;        // Spans off-channel visit switch latency if ADDBA Resp arrives near visit end.
     static constexpr uint8_t maxAttempts = 4;  // Initial request plus three retries.
     PeerBaState state;
     uint8_t token, attempts;
@@ -458,7 +458,7 @@ struct RxBa {
     MtkAwdl::BaRequest pendingRequest;
     uint16_t ssn, window;
     uint8_t tid, token;
-    bool pending, active, firmwareMayExist, stopping, unsupported;
+    bool pending, active, firmwareMayExist, stopping, unsupported, responsePending;
     uint64_t setupUS;
 
     bool matchesDuplicate(const MtkAwdl::BaRequest &request, uint16_t reorderHead, uint64_t now) const {
@@ -614,20 +614,38 @@ struct Slot {
 
     void stopRxBa() {
         for (auto &session : rxBa)
-            session.active = session.pending = false;
+            session.active = session.pending = session.responsePending = false;
     }
 
     static constexpr uint64_t stickyGraceUS = 3000000;
 
-    bool matches(const uint8_t *destination, uint8_t currentChannel) const {
-        return active && currentChannel == channel && memcmp(mac, destination, sizeof(mac)) == 0;
+    bool matchesPeer(const uint8_t *destination) const {
+        return active && memcmp(mac, destination, sizeof(mac)) == 0;
     }
 
-    bool stickyForOtherPeer(uint8_t currentChannel, uint64_t nowUS) const {
-        if (!active || currentChannel != channel)
+    bool matches(const uint8_t *destination, uint8_t currentChannel) const {
+        return matchesPeer(destination) && currentChannel == channel;
+    }
+
+    bool usableOnChannel(const uint8_t *destination, uint8_t currentChannel,
+                         bool offchanEnabled = false) const {
+        if (!matchesPeer(destination) || !currentChannel)
+            return false;
+        if (currentChannel == channel)
+            return true;
+        return offchanEnabled && width.code == CMD_CBW_20MHZ &&
+            (currentChannel >= 36) == (channel >= 36);
+    }
+
+    bool hasRecentTraffic(uint64_t nowUS) const {
+        if (!active)
             return false;
         const uint64_t lastData = lastDataAckUS > lastDataRxUS ? lastDataAckUS : lastDataRxUS;
         return lastData && nowUS >= lastData && nowUS - lastData < stickyGraceUS;
+    }
+
+    bool stickyForOtherPeer(uint8_t currentChannel, uint64_t nowUS) const {
+        return currentChannel == channel && hasRecentTraffic(nowUS);
     }
 
     // MCU commands may time out after applying the update. Keep ownership until

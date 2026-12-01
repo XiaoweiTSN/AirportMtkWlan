@@ -159,6 +159,18 @@ int main()
     visit.sc_offchan.away = 149;
     const auto narrow = MwxAwdlPeer::ChannelWidth{};
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1,8), narrow));
+    // Off-channel visits never emit unadvertised HE; WCID 14 on 149 uses 20 MHz VHT 2SS MCS8.
+    visit.sc_awdl_peer.channel = 149;
+    visit.sc_awdl_peer.width = {CMD_CBW_20MHZ, 149};
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 8), {CMD_CBW_20MHZ, 149}));
+    // Dual-channel 20 MHz peer installed on 149 remains usable on 5 GHz home 157 when offchan is enabled.
+    visit.sc_offchan.enabled = true;
+    visit.sc_offchan.phase = Phase::Home;
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 8), {CMD_CBW_20MHZ, 149}));
+    visit.sc_offchan.enabled = false;
+    visit.sc_offchan.phase = Phase::Away;
+    visit.sc_awdl_peer.channel = 157;
+    visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
     g_knob_vht = 0;
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate((MT_PHY_TYPE_HT << MT_TX_RATE_MODE_SHIFT) | 7, narrow));
     g_knob_vht = 1;
