@@ -33,6 +33,7 @@ constexpr unsigned kPeerDozeMaxEntries = 5;
 struct PeerSyncInfo {
     uint16_t awCounter, downCounterTU, awPeriodTU;
     uint8_t channels[kPeerSeqEntries];
+    uint8_t opClasses[kPeerSeqEntries];
     // TLV 4's AW extension and common lengths (TU) and presence mode, for the Apple election rules.
     uint16_t awExtTU, awCommonTU;
     uint8_t presenceMode;
@@ -85,6 +86,7 @@ inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *ou
                                                      opClass >= 115 && opClass <= 130))))
                     return false;
                 info.channels[k] = channel;
+                info.opClasses[k] = opClass;
             }
             haveSeq = true;
             if (badSequence) *badSequence = false;

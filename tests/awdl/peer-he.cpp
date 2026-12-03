@@ -25,6 +25,11 @@ struct OSSymbol : OSObject {
     explicit OSSymbol(const char *s) : key(s) {}
     const char *getCStringNoCopy() const { return key; }
 };
+struct OSString : OSObject {
+    const char *text;
+    explicit OSString(const char *s) : text(s) {}
+    const char *getCStringNoCopy() const { return text; }
+};
 struct OSBoolean : OSObject {
     bool v; explicit OSBoolean(bool b) : v(b) {}
     bool getValue() const { return v; }

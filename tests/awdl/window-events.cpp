@@ -77,15 +77,35 @@ struct MtkAWDLInterface : IO80211AWDLProtocol {
     bool serviceVisitPlan(AirportItlwm *);
     uint64_t nextPeerVisitUS = 0;
     MtkAwdl::VisitTraffic heldVisit{};
-    struct { MtkAwdl::VisitTraffic awayAck; bool offchan2g; } lastCompletions{};
+    struct {
+        MtkAwdl::VisitTraffic awayAck;
+        bool offchan = true, offchan2g = false, peerWcidActive = false;
+        uint8_t radioBw = 80, peerChannel = 0;
+        uint8_t peerMac[6]{};
+        uint64_t peerLastDataAckUS = 0;
+    } lastCompletions{};
     struct { uint8_t bytes[6], heldForChannel; uint64_t queuedUS; } dataFrames[1]{};
     unsigned dataHead = 0, dataQueued = 0;
     struct {
         uint32_t frames, channel;
         uint8_t address[6];
-        uint64_t lastDataRxUS, lastScheduleUS;
+        uint64_t lastFrameUS, lastDataRxUS, lastScheduleUS;
         ItlAWDL::PeerSyncInfo sync;
     } observedPeers[2]{};
+    bool infraAllowed = true;
+    MtkAwdl::SessionPolicy currentSessionPolicy{};
+    MtkAwdl::SessionPlan currentSessionPlan{};
+    MtkAwdl::MacRadioProfile buildRadioProfile() const {
+        MtkAwdl::MacRadioProfile r{};
+        r.homeChannel = infraChannel;
+        r.homeWidthMhz = lastCompletions.radioBw >= 40 ? lastCompletions.radioBw : 20;
+        r.homeAllowed = infraAllowed;
+        r.offchanEnabled = lastCompletions.offchan;
+        r.allow2GVisits = lastCompletions.offchan2g;
+        return r;
+    }
+    void updateSessionState(const MtkAwdl::MacRadioProfile &, const MtkAwdl::SessionPlan &, uint64_t) {}
+    const uint8_t *queuedUnicastPeer() const { return nullptr; }
     bool windowStopping = false, visiting = false;
     IOService *endProvider = nullptr;
     IOOptionBits endOptions = 0;

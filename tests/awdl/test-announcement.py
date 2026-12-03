@@ -291,6 +291,103 @@ int main()
         tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true));
     assert(!MtkAwdl::buildAnnouncement(ourAddress, 36, 1, 0, supplied, sizeof(supplied),
         tlvs, sizeof(tlvs), frame, 80, &length, &services, true));
+
+    // Away-channel discovery: MinimalSocialWithHome keeps ONLY slots 2 & 10 on 149 and puts
+    // home 157 (80 MHz OpClass 128) on the other 14 slots so same-channel iPhones never migrate to 149.
+    MtkAwdl::AnnouncementTiming mixed{};
+    mixed.channelWidthMhz = 20;
+    mixed.homeChannel = 157;
+    mixed.homeWidthMhz = 80;
+    mixed.awayTlv18 = MtkAwdl::AwayTlv18Mode::MinimalSocialWithHome;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 4, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, mixed));
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint8_t expectCh = (i == 2 || i == 10) ? 149 : 157;
+        const uint8_t expectCls = (i == 2 || i == 10) ? ItlAWDL::globalOperatingClass(149, 20)
+                                                      : ItlAWDL::globalOperatingClass(157, 80);
+        assert(frame[slots + 9 + i * 2] == expectCh);
+        assert(frame[slots + 10 + i * 2] == expectCls);
+    }
+    // MatchPeerWithHome aligns to an idle off-channel peer's 149 slots while keeping home on the rest.
+    ItlAWDL::PeerSyncInfo offchanPeer{};
+    offchanPeer.channels[0] = 149;
+    offchanPeer.channels[1] = 149;
+    offchanPeer.channels[9] = 149;
+    mixed.sync = &offchanPeer;
+    mixed.awayTlv18 = MtkAwdl::AwayTlv18Mode::MatchPeerWithHome;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 5, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, mixed));
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool awaySlot = i == 0 || i == 1 || i == 9;
+        const uint8_t expectCh = awaySlot ? 149 : 157;
+        const uint8_t expectCls = awaySlot ? ItlAWDL::globalOperatingClass(149, 20)
+                                           : ItlAWDL::globalOperatingClass(157, 80);
+        assert(frame[slots + 9 + i * 2] == expectCh);
+        assert(frame[slots + 10 + i * 2] == expectCls);
+    }
+    // FullAway (active OffChannelSession) advertises 149 on all 16 slots for maximum extension throughput.
+    mixed.awayTlv18 = MtkAwdl::AwayTlv18Mode::FullAway;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 6, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, mixed));
+    for (unsigned i = 0; i < 16; ++i) {
+        assert(frame[slots + 9 + i * 2] == 149);
+        assert(frame[slots + 10 + i * 2] == ItlAWDL::globalOperatingClass(149, 20));
+    }
+    // Composite OffChannelSession schedule (149/80x11 + 157/80x5) MUST produce bit-for-bit
+    // identical TLV 18 whether transmitted on away=149 or during Home Gap on home=157.
+    ItlAWDL::PeerSyncInfo dataPeer{};
+    for (unsigned i : {0u, 1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 13u}) dataPeer.channels[i] = 149;
+    for (unsigned i : {6u, 7u, 14u, 15u}) dataPeer.channels[i] = 157;
+    dataPeer.channels[8] = 6;
+    uint8_t awayTlv[44]{}, homeTlv[44]{};
+    MtkAwdl::AnnouncementTiming onAway{};
+    onAway.channelWidthMhz = 80;
+    onAway.homeChannel = 157;
+    onAway.homeWidthMhz = 80;
+    onAway.awayTlv18 = MtkAwdl::AwayTlv18Mode::MatchPeerWithHome;
+    onAway.sync = &dataPeer;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 7, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, onAway));
+    memcpy(awayTlv, frame + slots, sizeof(awayTlv));
+
+    MtkAwdl::AnnouncementTiming onHome{};
+    onHome.channelWidthMhz = 80;
+    onHome.homeChannel = 157;
+    onHome.homeWidthMhz = 80;
+    onHome.awayChannel = 149;
+    onHome.awayWidthMhz = 80;
+    onHome.awayTlv18 = MtkAwdl::AwayTlv18Mode::MatchPeerWithHome;
+    onHome.sync = &dataPeer;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 157, 8, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, onHome));
+    memcpy(homeTlv, frame + slots, sizeof(homeTlv));
+    assert(!memcmp(awayTlv, homeTlv, sizeof(awayTlv)));
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool is149 = dataPeer.channels[i] == 149;
+        assert(homeTlv[9 + i * 2] == (is149 ? 149 : 157));
+        assert(homeTlv[10 + i * 2] == 128);
+    }
+    // Pure Single-Track Strategy B Tlv18Plan writes unavailable (0, 0) slots on home gaps identically on home & away.
+    MtkAwdl::MacRadioProfile r157{};
+    r157.homeChannel = 157; r157.homeWidthMhz = 80; r157.homeAllowed = true; r157.offchanEnabled = true;
+    const auto planB = MtkAwdl::buildSessionPlan(
+        r157, false, true, 149, true, 80, dataPeer.channels);
+    assert(planB.tlv18.valid);
+    MtkAwdl::AnnouncementTiming tB{};
+    tB.channelWidthMhz = 80;
+    tB.tlv18 = &planB.tlv18;
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 149, 9, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tB));
+    memcpy(awayTlv, frame + slots, sizeof(awayTlv));
+    assert(MtkAwdl::buildAnnouncement(ourAddress, 157, 10, 500000, mi, sizeof(mi),
+        tlvs, sizeof(tlvs), frame, sizeof(frame), &length, &services, true, tB));
+    memcpy(homeTlv, frame + slots, sizeof(homeTlv));
+    assert(!memcmp(awayTlv, homeTlv, sizeof(awayTlv)));
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool is149 = dataPeer.channels[i] == 149;
+        assert(homeTlv[9 + i * 2] == (is149 ? 149 : 0));
+        assert(homeTlv[10 + i * 2] == (is149 ? 128 : 0));
+    }
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-announcement-") as directory:

@@ -32,7 +32,12 @@ struct AirportItlwm {
 };
 
 struct MtkAWDLInterface {
-    struct Observation { uint8_t address[6], channel; unsigned frames; uint64_t lastFrameUS, lastDataRxUS; };
+    struct Observation {
+        uint8_t address[6], channel;
+        unsigned frames;
+        uint64_t lastFrameUS, lastScheduleUS, lastDataRxUS;
+        ItlAWDL::PeerSyncInfo sync;
+    };
     Observation observedPeers[8]{};
     struct Packet { uint16_t length; uint8_t bytes[64], heldForChannel; uint64_t queuedUS; };
     enum { dataCapacity = 32, kDataResumeLateUS = 4000 };
@@ -40,6 +45,8 @@ struct MtkAWDLInterface {
     unsigned dataHead{}, dataQueued{}, dataDoneCount{}, dataAckQueued{}, offchanTxHeld{}, offchanTxFlushed{};
     unsigned dataTxQueued{}, dataEct1Cleared{}, dataRejected{}, visitRequests{};
     uint8_t activeChannel = 157, infraChannel = 157, urgentChannel{}, timingPeer[6]{};
+    bool infraAllowed = true;
+    MtkAwdl::SessionPlan currentSessionPlan{};
     uint64_t urgentUntil{}, requestedMac = 4;
     uint16_t announcementSequence{};
     uint8_t announcementFrame[2048]{};
@@ -62,7 +69,7 @@ struct MtkAWDLInterface {
     void scheduleDataPump(bool);
     void radioChanged(AirportItlwm *);
     void hear(unsigned i, uint8_t ch, uint64_t at) {
-        observedPeers[i] = {{},ch,1,at,0};
+        observedPeers[i] = {{},ch,1,at,0,0,{}};
         memcpy(observedPeers[i].address, dst, 6);
     }
     void enqueue() {
@@ -148,6 +155,22 @@ int main() {
     iface.hear(0, 6, nowUS);
     assert(!MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, false, nowUS));
     assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 157, true, nowUS) == 6);
+    // Fresh home-channel evidence wins over a temporary away visit on 149.
+    iface.hear(0, 149, nowUS);
+    iface.hear(1, 157, nowUS - 500000);
+    assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 149, false, nowUS) == 157);
+    // Once home evidence ages past sessionHomeStickyUS (5 s), away channel takes over.
+    iface.hear(1, 157, nowUS - MtkAwdl::sessionHomeStickyUS);
+    assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 149, false, nowUS) == 149);
+    // Even without recent home frames, a peer whose fresh 149 schedule advertises home 157 routes to 157.
+    iface.observedPeers[0].lastScheduleUS = nowUS;
+    iface.observedPeers[0].sync.channels[0] = 157;
+    assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 149, false, nowUS) == 157);
+    // On a DFS/disallowed home channel (homeAllowed=false), the same peer routes to social 149.
+    assert(MtkAwdl::peerTxChannel(iface.observedPeers, dst, 157, 149, false, nowUS, false) == 149);
+    iface.observedPeers[0].lastScheduleUS = 0;
+    iface.observedPeers[0].sync = {};
+    iface.hear(1, 157, nowUS - 15000000);
 
     // Off-channel WCID 14 installed on channel 149 uses QoS + BA window (48, or 16 near visitTxUntil).
     radio.allowAwayQos = true;

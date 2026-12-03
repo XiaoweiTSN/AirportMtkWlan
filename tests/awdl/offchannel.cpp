@@ -51,6 +51,7 @@ struct mwx_softc {
     struct { unsigned mt_nfree = 64 - MT_PACKET_ID_FIRST, mt_count = 64; } sc_txwi;
     struct { unsigned dataInFlight = 0; } sc_awdl_completions;
     struct { uint8_t antenna_mask = 3, num_streams = 2; } sc_capa;
+    uint8_t sc_awdl_max_bw = 80;
     void *sc_awdl_controller = this;
     uint8_t sc_awdl_mac[6] = {2,1,2,3,4,5};
     mwx_softc() {
@@ -202,6 +203,11 @@ static void schedule() {
     v.lastHomeData = sim.now - 499999;
     assert(!due()); --v.lastHomeData;
     assert(due());
+    v.noteHomeActivity(sim.now - MwxOffchannel::State::homeBusyGraceUS + 1, false);
+    assert(!due());
+    v.homeBusyUntil = sim.now;
+    assert(due());
+    v.homeBusyUntil = 0;
     for (auto p : {&sc.sc_detaching,&sc.sc_suspended,&sc.sc_resetting,&sc.sc_ic.ic_wcl_scan_requested,&sc.sc_awdl_peer_busy}) {
         *p = true; assert(!due()); *p = false;
     }
@@ -338,14 +344,14 @@ static void activePeerRuns() {
     struct Observation {
         uint32_t frames, channel;
         uint8_t address[6];
-        uint64_t lastScheduleUS, lastDataRxUS;
+        uint64_t lastFrameUS, lastScheduleUS, lastDataRxUS;
         ItlAWDL::PeerSyncInfo sync;
     } peers[2]{};
     MtkAwdl::VisitTraffic ack{}, held{};
     for (unsigned i = 0; i < 2; ++i) {
         auto &p = peers[i];
         p.frames = 12; p.channel = 149; p.address[5] = uint8_t(1+i);
-        p.lastScheduleUS = start + i*period;
+        p.lastFrameUS = p.lastScheduleUS = start + i*period;
         p.sync.awCounter = i ? 65532 : 12;
         p.sync.awPeriodTU = 16; p.sync.downCounterTU = 64;
         p.sync.channels[15] = p.sync.channels[0] = p.sync.channels[1] = 149;
@@ -384,6 +390,24 @@ static void activePeerRuns() {
     v.visit(radio,{157,CMD_CBW_80MHZ,155},p);
     assert(v.peerVisits == 1 && !v.sweepVisits && v.awaySince < next);
     assert(sim.now == next + 3*period + sim.moveUS);
+    // Regression: entering early using a larger previous enterTime.last (16 ms -> 22 ms lead)
+    // and completing faster (6 ms) must NOT self-cancel when plan() runs on Away arrival.
+    {
+        mwx_softc earlySc;
+        auto &ev = earlySc.sc_offchan;
+        ev.peer = select(heard);
+        ev.enterTime.record(16000);  // Previous move took 16 ms -> lead = 22 ms.
+        ev.homeSince = next - 200000;
+        MwxOffchannel::Visit ep{};
+        assert(ev.due(next - 22000, ep) && ep.aligned && ep.channel == 149);
+        // Simulate fast move (6 ms): enterTime.last shrinks to 6 ms, arriving 16 ms early.
+        ev.visitEntryLeadUS = ev.entryLead(149);
+        ev.enterTime.record(6000);
+        ev.phase = Phase::Away;
+        ev.away = 149;
+        const auto arrivalPlan = ev.plan(next - 16000);
+        assert(arrivalPlan.channel == 149 && arrivalPlan.aligned);
+    }
     peers[0].lastDataRxUS = heard + 1;
     assert(select(heard+1).cyclePhaseUS != v.peer.cyclePhaseUS);
     held = ack; held.timeUS = heard+1;
@@ -392,6 +416,30 @@ static void activePeerRuns() {
     assert(!v.plan(heard+3000000).aligned && v.plan(heard+3000000).channel == 149);
     peers[1].lastScheduleUS += 1000000;
     assert(!select(heard+3000000).mask); // Sync alone cannot renew a data lock.
+    // A peer advertising our home channel (157) in its sync sequence must NOT lock off-channel visits.
+    Observation sameMac[2]{};
+    sameMac[0] = peers[1];
+    sameMac[0].lastScheduleUS = heard;
+    sameMac[0].lastDataRxUS = heard;
+    sameMac[0].sync.channels[0] = 157;
+    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, ack, {}, heard).mask);
+    // Dropping 157 from the peer's sync sequence re-enables off-channel visits once home
+    // has been silent past sessionHomeStickyUS (5 s), even if an older home entry still exists.
+    const uint64_t tCheck = heard + MtkAwdl::sessionHomeStickyUS;
+    sameMac[0].sync.channels[0] = 149;
+    sameMac[0].lastFrameUS = sameMac[0].lastScheduleUS = sameMac[0].lastDataRxUS = tCheck;
+    sameMac[1] = sameMac[0];
+    sameMac[1].channel = 157;
+    sameMac[1].lastFrameUS = sameMac[1].lastScheduleUS = tCheck - MtkAwdl::sessionHomeStickyUS;
+    sameMac[1].lastDataRxUS = 0;
+    assert(MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).channel == 149);
+    // While home was heard within sessionHomeStickyUS (e.g. temporary Share-Sheet 149 burst), stay on home.
+    sameMac[1].lastFrameUS = tCheck - 1000000;
+    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).mask);
+    sameMac[1].lastFrameUS = tCheck - MtkAwdl::sessionHomeStickyUS;
+    // Fresh home-channel data RX from the same peer suppresses off-channel locking.
+    sameMac[1].lastDataRxUS = tCheck - 100000;
+    assert(!MtkAwdl::activeVisitPeer(sameMac, 157, false, {}, {}, tCheck).mask);
     // Active traffic on away channel extends across unspecified (0) slots but yields at explicit other-channel slots.
     MwxOffchannel::State ext{};
     ext.enabled = ext.syncEnabled = true; ext.home = 157;
@@ -599,4 +647,68 @@ int main() {
     assert(sim.commands.size() == 2);
     assert(sim.commands[0].cmd == MCU_EXT_CMD_CHANNEL_SWITCH && sim.commands[0].bytes[5] == CH_SWITCH_NORMAL);
     assert(sim.commands[1].cmd == MCU_EXT_CMD_CHANNEL_SWITCH && sim.commands[1].bytes[5] == CH_SWITCH_NORMAL);
+
+    // Off-channel 80 MHz / 40 MHz channel resolution with regulatory subchannel checks and fallback.
+    {
+        sim = {}; mwx_softc wide;
+        for (unsigned ch : {36, 40, 44, 48, 149, 153, 157, 161})
+            wide.sc_ic.ic_channels[ch] = {int(5000 + 5 * ch), IEEE80211_CHAN_5GHZ};
+        // Without normalSwitch -> forced 20 MHz for off-channel, but standalone (requireNormalSwitch=false) still resolves 80 MHz!
+        wide.sc_offchan.normalSwitch = false;
+        auto ch = mwx_offchan_resolve_channel(&wide, 149, 80);
+        assert(ch.primary == 149 && ch.width == CMD_CBW_20MHZ && ch.center == 149);
+        auto standaloneCh = mwx_offchan_resolve_channel(&wide, 149, 80, false);
+        assert(standaloneCh.primary == 149 && standaloneCh.width == CMD_CBW_80MHZ && standaloneCh.center == 155);
+        // With normalSwitch -> 149/80 (center 155) and 44/80 (center 42).
+        wide.sc_offchan.normalSwitch = true;
+        ch = mwx_offchan_resolve_channel(&wide, 149, 80);
+        assert(ch.primary == 149 && ch.width == CMD_CBW_80MHZ && ch.center == 155);
+        auto ch44 = mwx_offchan_resolve_channel(&wide, 44, 80);
+        assert(ch44.primary == 44 && ch44.width == CMD_CBW_80MHZ && ch44.center == 42);
+        // sc_awdl_max_bw=40 clamps 149/80 -> 149/40 (center 151) and 44/80 -> 44/40 (center 46).
+        wide.sc_awdl_max_bw = 40;
+        ch = mwx_offchan_resolve_channel(&wide, 149, 80);
+        assert(ch.primary == 149 && ch.width == CMD_CBW_40MHZ && ch.center == 151);
+        ch44 = mwx_offchan_resolve_channel(&wide, 44, 80);
+        assert(ch44.primary == 44 && ch44.width == CMD_CBW_40MHZ && ch44.center == 46);
+        wide.sc_awdl_max_bw = 80;
+        // Missing/passive subchannel 161 drops 149/80 -> 149/40; passive 153 drops 149/40 -> 149/20.
+        wide.sc_ic.ic_channels[161].ic_flags |= IEEE80211_CHAN_PASSIVE;
+        ch = mwx_offchan_resolve_channel(&wide, 149, 80);
+        assert(ch.primary == 149 && ch.width == CMD_CBW_40MHZ && ch.center == 151);
+        wide.sc_ic.ic_channels[153].ic_flags |= IEEE80211_CHAN_DFS;
+        ch = mwx_offchan_resolve_channel(&wide, 149, 80);
+        assert(ch.primary == 149 && ch.width == CMD_CBW_20MHZ && ch.center == 149);
+        wide.sc_ic.ic_channels[161].ic_flags = IEEE80211_CHAN_5GHZ;
+        wide.sc_ic.ic_channels[153].ic_flags = IEEE80211_CHAN_5GHZ;
+
+        // Executing a visit with resolved 149/80 visitOverride sends CMD_CBW_80MHZ center 155 + CH_SWITCH_NORMAL,
+        // and resets awayWidth/awayCenter cleanly after returning home.
+        MwxVisitRadio radio{&wide};
+        const auto resolved = mwx_offchan_resolve_channel(&wide, 149, 80);
+        wide.sc_offchan.visit(radio, {157, CMD_CBW_80MHZ, 155},
+                              {149, sim.now + 150000, 60, 250, false, false, 80}, resolved);
+        assert(sim.commands.size() == 2);
+        assert(sim.commands[0].cmd == MCU_EXT_CMD_CHANNEL_SWITCH &&
+               sim.commands[0].bytes[0] == 149 && sim.commands[0].bytes[1] == 155 &&
+               sim.commands[0].bytes[2] == CMD_CBW_80MHZ && sim.commands[0].bytes[5] == CH_SWITCH_NORMAL);
+        assert(wide.sc_offchan.awayWidth == CMD_CBW_20MHZ && wide.sc_offchan.awayCenter == 0);
+    }
+
+    // OffChannelSession uses 60 ms min home gap and is NOT blocked by stray home RX/busy grace.
+    {
+        sim = {}; mwx_softc sess;
+        auto &v = sess.sc_offchan;
+        v.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+        constexpr uint64_t period = 65536;
+        const uint64_t t = 20 * period;
+        v.peer = {0, t + 2000000, uint32_t(period), 0x3e3f, 149, 0xc1c0, 80};
+        v.homeSince = t - 60000;
+        v.lastHomeData = t - 5000;
+        v.homeBusyUntil = t + 500000;
+        MwxOffchannel::Visit p{};
+        assert(v.due(t, p) && p.aligned && p.channel == 149 && p.widthMhz == 80 && p.homeMs == 60);
+        v.homeSince = t - 59999;
+        assert(!v.due(t, p));
+    }
 }

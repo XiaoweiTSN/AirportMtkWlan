@@ -380,6 +380,7 @@ using MtkAwdl::PeerBaState;
 struct TxBa {
     static constexpr uint64_t timeoutUS = 750000;       // Spans Low-Power/Idle off-channel gap (up to 448 ms) + margin.
     static constexpr uint64_t retryUS = 500000;
+    static constexpr uint64_t cooldownRetryUS = 5000000; // Long backoff after exhausting quick retries on transient errors.
     static constexpr uint64_t prepareUS = 30000;        // Drains up to 16 non-aggregated in-flight frames (~5-10 ms).
     static constexpr uint64_t prepareRetryUS = 150000;
     static constexpr uint64_t commitUS = 250000;        // Spans off-channel visit switch latency if ADDBA Resp arrives near visit end.
@@ -455,16 +456,58 @@ constexpr uint8_t rxBaTids = 8;
 
 struct RxBa {
     static constexpr uint64_t duplicateWindowUS = 500000;
+    static constexpr uint64_t recoveryBurstWindowUS = 200000;
+    static constexpr uint64_t recoveryCooldownUS = 500000;
+    static constexpr uint8_t recoveryBurstThreshold = 8;
+    static constexpr uint8_t maxRecoveryDelbas = 6;
     MtkAwdl::BaRequest pendingRequest;
     uint16_t ssn, window;
     uint8_t tid, token;
     bool pending, active, firmwareMayExist, stopping, unsupported, responsePending;
     uint64_t setupUS;
+    uint64_t lastBurstUS, lastRecoveryDelbaUS;
+    uint8_t unackedBurstCount, recoveryDelbas;
 
     bool matchesDuplicate(const MtkAwdl::BaRequest &request, uint16_t reorderHead, uint64_t now) const {
         return active && ssn == request.ssn && token == request.token &&
             MtkAwdl::RxReorder<void *>::distance(reorderHead, request.ssn) < window &&
             setupUS && now >= setupUS && now - setupUS < duplicateWindowUS;
+    }
+
+    void resetRecovery() {
+        unackedBurstCount = 0;
+        recoveryDelbas = 0;
+        lastBurstUS = 0;
+    }
+
+    // IEEE 802.11-2020 §10.24.7 self-healing: if the originator keeps sending BARs or
+    // QoS data bursts while our recipient RX BA is inactive (e.g. after a WCID rebuild
+    // where DELBA was lost or missed), emit a rate-limited Recipient DELBA so the peer
+    // immediately re-initiates ADDBA Request.
+    bool shouldSendRecoveryDelba(uint64_t now, bool fromBar) {
+        if (active || pending || responsePending || stopping || unsupported)
+            return false;
+        if (lastRecoveryDelbaUS && now >= lastRecoveryDelbaUS &&
+            now - lastRecoveryDelbaUS < recoveryCooldownUS)
+            return false;
+        if (fromBar) {
+            lastRecoveryDelbaUS = now;
+            unackedBurstCount = 0;
+            return true;
+        }
+        if (recoveryDelbas >= maxRecoveryDelbas)
+            return false;
+        if (!lastBurstUS || now < lastBurstUS || now - lastBurstUS > recoveryBurstWindowUS)
+            unackedBurstCount = 1;
+        else if (unackedBurstCount < 255)
+            ++unackedBurstCount;
+        lastBurstUS = now;
+        if (unackedBurstCount < recoveryBurstThreshold)
+            return false;
+        unackedBurstCount = 0;
+        lastRecoveryDelbaUS = now;
+        ++recoveryDelbas;
+        return true;
     }
 };
 
@@ -628,19 +671,35 @@ struct Slot {
     }
 
     bool usableOnChannel(const uint8_t *destination, uint8_t currentChannel,
-                         bool offchanEnabled = false) const {
+                         bool offchanEnabled = false, uint8_t homeChannel = 0,
+                         uint8_t homeWidthCode = CMD_CBW_20MHZ,
+                         uint8_t desiredWidthCode = CMD_CBW_20MHZ) const {
         if (!matchesPeer(destination) || !currentChannel)
             return false;
-        if (currentChannel == channel)
-            return true;
-        return offchanEnabled && width.code == CMD_CBW_20MHZ &&
-            (currentChannel >= 36) == (channel >= 36);
+        if (currentChannel == channel) {
+            if (homeChannel && currentChannel == homeChannel)
+                return width.code == homeWidthCode;
+            return desiredWidthCode == CMD_CBW_20MHZ || width.code == desiredWidthCode;
+        }
+        if (homeChannel && currentChannel == homeChannel && width.code != homeWidthCode)
+            return false;
+        return offchanEnabled && (currentChannel >= 36) == (channel >= 36) &&
+            (width.code == CMD_CBW_20MHZ ||
+             (homeChannel && currentChannel == homeChannel && width.code == homeWidthCode));
     }
 
     bool hasRecentTraffic(uint64_t nowUS) const {
         if (!active)
             return false;
-        const uint64_t lastData = lastDataAckUS > lastDataRxUS ? lastDataAckUS : lastDataRxUS;
+        uint64_t lastData = lastDataAckUS > lastDataRxUS ? lastDataAckUS : lastDataRxUS;
+        for (const auto &session : rxBa) {
+            if (session.pending || session.responsePending)
+                return true;
+            if (session.active && session.setupUS > lastData)
+                lastData = session.setupUS;
+        }
+        if (ba.requested())
+            return true;
         return lastData && nowUS >= lastData && nowUS - lastData < stickyGraceUS;
     }
 

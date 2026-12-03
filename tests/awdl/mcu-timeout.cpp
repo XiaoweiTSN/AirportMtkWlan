@@ -63,9 +63,10 @@ struct mwx_softc {
         uint8_t channel;
         bool valid;
     } sc_awdl_pending_rx_ba{};
-    struct { unsigned ic_state = 4, ic_caps = 0; struct { uint16_t tx_mcs_80 = 0xfffa; } ic_he_mcs_nss_supp; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
+    struct ieee80211_node { int unused = 0; };
+    struct { unsigned ic_state = 4, ic_caps = 0; ieee80211_node *ic_bss = nullptr; struct { uint16_t tx_mcs_80 = 0xfffa; } ic_he_mcs_nss_supp; struct { unsigned if_flags = IFF_RUNNING; } ic_if; } sc_ic;
     struct { uint8_t num_streams = 2, antenna_mask = 3; } sc_capa;
-    struct { uint8_t wmm_idx = 0; } sc_vif;
+    struct { uint8_t wmm_idx = 0; struct { ieee80211_node ni; } vif_mn; } sc_vif;
     MwxAwdlPeer::StationConfig sc_awdl_station_config{};
     MwxAwdlPeer::HeLink sc_awdl_he{};
     pci_intr_handle_t sc_ih;
@@ -79,6 +80,12 @@ struct mwx_softc {
     uint32_t sc_awdl_peer_wtbl_prera[16]{};
 };
 static constexpr unsigned IEEE80211_C_HE = 0x200000;
+static constexpr unsigned IEEE80211_S_RUN = 4;
+static unsigned delbaSent = 0;
+static int mwx_awdl_ba_send(mwx_softc *, mwx_softc::ieee80211_node *, const uint8_t *, size_t, uint8_t = 0) {
+    ++delbaSent;
+    return 0;
+}
 static unsigned sent, failAt, rejectAt, resets;
 static std::vector<std::vector<uint8_t>> requests;
 static uint64_t now;

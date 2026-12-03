@@ -45,6 +45,15 @@ inline void buildDelba(uint8_t (&frame)[baDelbaLength], const uint8_t *source,
     ItlAWDL::write16(frame + 28, 37);  // QSTA leaving the BA agreement.
 }
 
+inline void buildRecipientDelba(uint8_t (&frame)[baDelbaLength], const uint8_t *source,
+                                const uint8_t *peer, uint8_t tid, bool peerBssid = false) {
+    buildBaHeader(frame, sizeof(frame), source, peer, baDelba);
+    if (peerBssid)
+        memcpy(frame + 16, peer, 6);
+    ItlAWDL::write16(frame + 26, uint16_t(uint16_t(tid & 0x0f) << 12));  // Initiator bit = 0 (recipient).
+    ItlAWDL::write16(frame + 28, 37);  // QSTA leaving the BA agreement.
+}
+
 inline bool baRequestWindow(bool present, uint64_t now, uint64_t lastPeerRx) {
     constexpr uint64_t recentRxUS = 20000;
     return present && lastPeerRx && now >= lastPeerRx && now - lastPeerRx <= recentRxUS;
@@ -119,7 +128,10 @@ inline bool parseBar(const uint8_t *frame, size_t length, uint8_t &tid, uint16_t
 // Skywalk, including a finite wait for a missing MPDU or a lost BAR.
 template <typename Packet>
 struct RxReorder {
-    static constexpr uint64_t gapTimeoutUS = 40000;
+    // Must exceed at least two AWDL extended availability windows (~131 ms) so
+    // an MPDU awaiting retransmission across a peer's 65.5 ms social-channel hop
+    // is not prematurely skipped and later dropped as DropOld.
+    static constexpr uint64_t gapTimeoutUS = 150000;
     Packet frames[baWindow] = {};
     uint16_t head = 0, window = 0, queued = 0;
     uint64_t gapSince = 0;
@@ -192,11 +204,26 @@ struct RxReorder {
 
     template <typename Deliver>
     bool expire(uint64_t now, Deliver deliver) {
-        if (gapSince && now >= gapSince && now - gapSince >= gapTimeoutUS) {
+        if (!gapSince || now < gapSince || now - gapSince < gapTimeoutUS)
+            return false;
+        if (!queued) {
+            gapSince = 0;
+            return false;
+        }
+        // Skip only the timed-out missing hole, deliver the contiguous run after
+        // it, and preserve reordering for any newer buffered gap.
+        unsigned steps = 0;
+        while (steps < baWindow && !frames[head % baWindow]) {
+            head = (head + 1) & 0xfff;
+            ++steps;
+        }
+        if (steps >= baWindow) {
             finish(deliver);
             return true;
         }
-        return false;
+        gapSince = 0;
+        contiguous(now, deliver);
+        return true;
     }
 
     template <typename Discard>

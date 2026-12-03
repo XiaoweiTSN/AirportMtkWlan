@@ -243,7 +243,7 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                 return result;
             MtkAwdl::AnnouncementCompletions counts;
             if (self->fHalService->readAwdlAnnouncementCompletions(counts)) {
-                char summary[416];
+                char summary[448];
                 snprintf(summary, sizeof(summary),
                     "gen=%u fixed_ba=%u max_bw=%u bw=%u cap_mask=0x%02x sco=%u two_stage=%u bss_conn=%u ap_role=%u ra_fixed=%u he=%u amsdu=%u offchan=%u offchan_2g=%u offchan_dwell_ms=%u offchan_home_ms=%u offchan_rx_open=%u offchan_normal_sw=%u offchan_rx_ba=%u tx_ba=%u",
                     counts.peerTuneGen, unsigned(counts.peerFixedBa), unsigned(counts.peerMaxBw),
@@ -257,6 +257,8 @@ IOReturn AirportItlwm::setProperties(OSObject *properties)
                     unsigned(counts.peerBaState != MtkAwdl::PeerBaState::Disabled));
                 self->setProperty("MtkAwdlTuneApplied", summary);
             }
+            if (req.tunesVisits())
+                self->awdlChannelChanged();
             MtkAwdl::WtblDiag diag;
             if (self->fHalService->readAwdlWtblDiag(diag)) {
                 char row[160];

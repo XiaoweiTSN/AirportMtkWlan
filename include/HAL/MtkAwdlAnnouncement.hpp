@@ -279,6 +279,7 @@ struct AnnouncementCompletions {
     uint8_t txRateIdx = 0;
     uint8_t peerBw = 20;
     uint8_t radioBw = 20;
+    uint8_t awayBw = 20;
     bool peerFixedBa = false;
     PeerTxStatus peerTxStatus;
     uint16_t peerWcid = 0;
@@ -452,6 +453,12 @@ struct AnnouncementTiming {
     const ItlAWDL::PeerSyncInfo *sync = nullptr;
     uint64_t localEpochUS = 0;
     uint8_t channelWidthMhz = 20;
+    uint8_t homeChannel = 0;
+    uint8_t homeWidthMhz = 20;
+    uint8_t awayChannel = 0;
+    uint8_t awayWidthMhz = 20;
+    AwayTlv18Mode awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
+    const Tlv18Plan *tlv18 = nullptr;
 };
 
 struct AdvertisedElection {
@@ -537,9 +544,30 @@ inline bool buildAnnouncement(const uint8_t *source, uint8_t channel, uint16_t s
     ItlAWDL::write16(tlvs + 1, 41);
     constexpr uint8_t header[] = {15, 3, 0, 3, 0xff, 0xff};
     memcpy(tlvs + 3, header, sizeof(header));
-    for (unsigned i = 0; i < 16; ++i) {
-        tlvs[9 + i * 2] = channel;
-        tlvs[10 + i * 2] = channelClass;
+    if (timing.tlv18 && timing.tlv18->valid) {
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t ch = timing.tlv18->channels[i];
+            const uint8_t bw = timing.tlv18->widthsMhz[i];
+            const uint8_t cls = ch ? ItlAWDL::globalOperatingClass(ch, bw) : 0;
+            tlvs[9 + i * 2] = cls ? ch : 0;
+            tlvs[10 + i * 2] = cls;
+        }
+    } else {
+        const uint8_t primaryAway = timing.awayChannel ? timing.awayChannel : channel;
+        const uint8_t primaryAwayClass = timing.awayChannel ?
+            ItlAWDL::globalOperatingClass(timing.awayChannel, timing.awayWidthMhz) : channelClass;
+        const uint8_t homeClass = timing.homeChannel && timing.homeChannel != primaryAway &&
+            timing.awayTlv18 != AwayTlv18Mode::FullAway ?
+            ItlAWDL::globalOperatingClass(timing.homeChannel, timing.homeWidthMhz) : 0;
+        const bool syncHasAway = homeClass && timing.awayTlv18 == AwayTlv18Mode::MatchPeerWithHome &&
+            timing.sync && primaryAwayClass && sequenceContainsChannel(timing.sync->channels, primaryAway);
+        for (unsigned i = 0; i < 16; ++i) {
+            const bool minimalSocial = primaryAway <= 14 ? (i == 0 || i == 8) : (i == 2 || i == 10);
+            const bool keepAway = !homeClass ||
+                (syncHasAway ? timing.sync->channels[i] == primaryAway : minimalSocial);
+            tlvs[9 + i * 2] = keepAway ? primaryAway : timing.homeChannel;
+            tlvs[10 + i * 2] = keepAway ? primaryAwayClass : homeClass;
+        }
     }
     memset(tlvs + 41, 0, 3);  // TLV 18's trailing padding.
     size_t used = 44;

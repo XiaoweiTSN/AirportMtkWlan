@@ -123,6 +123,7 @@ struct mwx_softc {
     struct { int ic_state; ieee80211_node *ic_bss; } sc_ic;
     struct { struct { ieee80211_node ni; } vif_mn; } sc_vif;
     uint8_t sc_awdl_mac[6], sc_awdl_tx_channel;
+    ChannelWidth sc_awdl_width;
     Slot sc_awdl_peer;
     MwxOffchannel::State sc_offchan;
     MtkAwdl::RxReorder<mbuf_t> sc_awdl_reorder[rxBaTids];
@@ -355,6 +356,7 @@ static void testAwayBaDecline()
     sc.sc_awdl_dev_active = true;
     sc.sc_awdl_tx_channel = 157;
     sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
     sc.sc_offchan.away = 149;
     sc.sc_offchan.visitEnd = rxBaNowUS + 60000;
     memcpy(sc.sc_awdl_mac, firstMac, 6);
@@ -399,6 +401,7 @@ static void testAwayBaDecline()
     // with status 37 both before and after WCID 14 is active on ch 149 (so off-channel
     // TX BA can operate without unstable off-channel RX BA).
     sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
     sc.sc_offchan.away = 149;
     sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
     sc.sc_awdl_peer = {};
@@ -450,7 +453,20 @@ static void testAwayBaDecline()
     sc.sc_awdl_peer.width = {CMD_CBW_20MHZ, 149};
     assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 149, true));
     assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true));
+    assert(!sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true, 157, CMD_CBW_80MHZ));
+    assert(sc.sc_awdl_peer.usableOnChannel(nextMac, 157, true, 157, CMD_CBW_20MHZ));
     assert(!sc.sc_awdl_peer.usableOnChannel(nextMac, 6, true));
+    // During Discovery sweeps on away (sessionMode != OffChannelSession), away ADDBA is silently ignored
+    // without sending STATUS_REFUSED so off-channel peers promote to OffChannelSession and retry cleanly.
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::Discovery;
+    const auto declinesBeforeDisc = c.peerBaRxAwayDeclines;
+    sc.sc_awdl_peer.rxBa[0].pending = false;
+    buildBaRequest(frame, nextMac, firstMac, 43, 500);
+    ItlAWDL::write16(frame + 27, (64 << 6) | (0 << 2) | baImmediate);
+    assert(mwx_awdl_ba_rx(&sc, &packet, 149));
+    assert(c.peerBaRxAwayDeclines == declinesBeforeDisc);
+    assert(!sc.sc_awdl_peer.rxBa[0].pending);
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
     buildBaRequest(frame, nextMac, firstMac, 44, 600);
     ItlAWDL::write16(frame + 27, (64 << 6) | (2 << 2) | baImmediate);
     assert(mwx_awdl_ba_rx(&sc, &packet, 149) && sc.sc_awdl_peer.rxBa[2].pending);
@@ -460,12 +476,40 @@ static void testAwayBaDecline()
     advanceNowAfterProgramRxBa = 0;
     assert((rxBaCommands == std::vector<int>{1}) && sc.sc_awdl_peer.rxBa[2].active &&
            sc.sc_awdl_peer.rxBa[2].responsePending);
-    // Next opportunity on home channel 157 (dual-channel 5 GHz peer!) sends the deferred ADDBA Resp with 0 MCU cmds.
+    // Pure Single-Track Strategy B: home gaps in OffChannelSession are 100% silent (deferred Resp stays pending).
     sc.sc_offchan.phase = Phase::Home;
+    sc.sc_offchan.sessionMode = MtkAwdl::SessionMode::OffChannelSession;
+    sc.sc_offchan.allowHomeData = false;
     rxBaCommands.clear();
     mwx_awdl_rx_ba_service(&sc, firmware, 2);
-    assert((rxBaCommands == std::vector<int>{3}) && !sc.sc_awdl_peer.rxBa[2].responsePending);
+    assert(rxBaCommands.empty() && sc.sc_awdl_peer.rxBa[2].responsePending);
+    // Returning to Away 149 in OffChannelSession delivers the deferred ADDBA Resp with 0 MCU cmds.
     sc.sc_offchan.phase = Phase::Away;
+    sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
+    mwx_awdl_rx_ba_service(&sc, firmware, 2);
+    assert((rxBaCommands == std::vector<int>{3}) && !sc.sc_awdl_peer.rxBa[2].responsePending);
+
+    // Transient TX BA errors (ETIMEDOUT / ECANCELED) back off to cooldownRetryUS after maxAttempts
+    // instead of permanently locking out TX BA; peer refusal (retry=false) still stops retrying.
+    sc.sc_awdl_peer.ba = {};
+    for (uint8_t i = 0; i < TxBa::maxAttempts; ++i) {
+        assert(sc.sc_awdl_peer.ba.canRequest(rxBaNowUS));
+        sc.sc_awdl_peer.ba.request(uint8_t(50 + i), rxBaNowUS);
+        mwx_awdl_ba_error(&sc, 60, true, true);
+        if (i + 1 < TxBa::maxAttempts) {
+            assert(!sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::retryUS - 1));
+            rxBaNowUS += TxBa::retryUS;
+        }
+    }
+    assert(sc.sc_awdl_peer.ba.attempts == 0 && sc.sc_awdl_peer.ba.retryAllowed);
+    assert(!sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::retryUS));
+    assert(!sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::cooldownRetryUS - 1));
+    assert(sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::cooldownRetryUS));
+    rxBaNowUS += TxBa::cooldownRetryUS;
+    sc.sc_awdl_peer.ba.request(60, rxBaNowUS);
+    mwx_awdl_ba_error(&sc, 37, false, false);  // Explicit peer decline: never retry.
+    assert(!sc.sc_awdl_peer.ba.retryAllowed && !sc.sc_awdl_peer.ba.canRequest(rxBaNowUS + TxBa::cooldownRetryUS * 10));
+    sc.sc_awdl_peer.ba = {};
     sc.sc_offchan.visitEnd = rxBaNowUS + 80000;
 
     sc.sc_awdl_peer.ba.request(41, rxBaNowUS);
@@ -540,10 +584,17 @@ static void testRxReordering()
     assert((delivered == std::vector<int>{1, 2}) && reorder.head == 1);
     reorder.receive(4, 3, 2000, deliver, discard);
     reorder.receive(5, 6, 3000, deliver, discard);
-    reorder.expire(41999, deliver);
+    // Must survive single-slot (65.5 ms) and two-slot (131 ms) AWDL hops.
+    reorder.expire(67536, deliver);
+    reorder.expire(151999, deliver);
     assert(delivered.size() == 2);
-    reorder.expire(42000, deliver);
-    assert((delivered == std::vector<int>{1, 2, 4, 5}) && reorder.head == 7);
+    // Timeout skips only the timed-out hole (1..2 -> deliver 3) while keeping
+    // the newer gap (4..5 -> buffered 6) ordered until its own timeout.
+    assert(reorder.expire(152000, deliver));
+    assert((delivered == std::vector<int>{1, 2, 4}) && reorder.head == 4 && reorder.queued == 1);
+    assert(!reorder.expire(301999, deliver));
+    assert(reorder.expire(302000, deliver));
+    assert((delivered == std::vector<int>{1, 2, 4, 5}) && reorder.head == 7 && reorder.queued == 0);
     uint8_t bar[20] = {0x84};
     ItlAWDL::write16(bar + 16, (5 << 12) | 4);
     ItlAWDL::write16(bar + 18, 12 << 4);
@@ -551,11 +602,11 @@ static void testRxReordering()
     uint16_t ssn;
     assert(parseBar(bar, sizeof(bar), tid, ssn) && tid == 5 && ssn == 12);
     assert(!parseBar(bar, 19, tid, ssn));
-    reorder.receive(6, 12, 43000, deliver, discard);
-    reorder.bar(ssn, 43001, deliver);
+    reorder.receive(6, 12, 303000, deliver, discard);
+    reorder.bar(ssn, 303001, deliver);
     assert(delivered.back() == 6 && reorder.head == 13);
-    reorder.receive(7, 14, 44000, deliver, discard);
-    reorder.receive(8, 90, 45000, deliver, discard);
+    reorder.receive(7, 14, 304000, deliver, discard);
+    reorder.receive(8, 90, 305000, deliver, discard);
     assert(delivered.back() == 7 && reorder.head == 83 && reorder.queued == 1);
     reorder.clear(discard);
     assert(discarded.back() == 8 && reorder.window == 0 && reorder.queued == 0);
@@ -1010,6 +1061,69 @@ static void testFailureSteps()
     assert(!firmware.bssActive && !firmware.stationActive);
 }
 
+static void testRxBaRecoveryAndSticky()
+{
+    RxBa rx = {};
+    // Below burst threshold (7 QoS frames): should not emit recovery DELBA.
+    for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold - 1; ++i)
+        assert(!rx.shouldSendRecoveryDelba(1000000ULL + i * 1000ULL, false));
+    // 8th QoS frame within 200ms triggers recovery DELBA.
+    assert(rx.shouldSendRecoveryDelba(1010000ULL, false));
+    assert(rx.recoveryDelbas == 1);
+    // Cooldown (500ms) suppresses both QoS burst and BAR immediately after.
+    for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold; ++i)
+        assert(!rx.shouldSendRecoveryDelba(1100000ULL + i * 1000ULL, false));
+    assert(!rx.shouldSendRecoveryDelba(1400000ULL, true));
+    // After cooldown expires, BAR triggers immediately without needing 8 frames.
+    assert(rx.shouldSendRecoveryDelba(1600000ULL, true));
+    // Window reset: sparse frames >200ms apart never reach threshold.
+    assert(!rx.shouldSendRecoveryDelba(2200000ULL, false));
+    assert(!rx.shouldSendRecoveryDelba(2500000ULL, false));
+    assert(rx.unackedBurstCount == 1);
+    // Cap maxRecoveryDelbas for QoS bursts (still allows explicit BAR after cooldown).
+    uint64_t t = 3000000ULL;
+    while (rx.recoveryDelbas < RxBa::maxRecoveryDelbas) {
+        t += RxBa::recoveryCooldownUS + 20000ULL;
+        for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold - 1; ++i)
+            assert(!rx.shouldSendRecoveryDelba(t + i * 1000ULL, false));
+        assert(rx.shouldSendRecoveryDelba(t + 10000ULL, false));
+    }
+    t += RxBa::recoveryCooldownUS + 20000ULL;
+    for (uint8_t i = 0; i < RxBa::recoveryBurstThreshold; ++i)
+        assert(!rx.shouldSendRecoveryDelba(t + i * 1000ULL, false));
+    assert(rx.shouldSendRecoveryDelba(t + 20000ULL, true));
+    // resetRecovery() restores budget (called on RACT).
+    rx.resetRecovery();
+    assert(rx.recoveryDelbas == 0 && rx.unackedBurstCount == 0);
+    // Active / pending / unsupported sessions never emit recovery DELBA.
+    rx.active = true;
+    assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+    rx.active = false;
+    rx.pending = true;
+    assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+    rx.pending = false;
+    rx.unsupported = true;
+    assert(!rx.shouldSendRecoveryDelba(t + 1000000ULL, true));
+
+    // Slot::hasRecentTraffic protects freshly established RX BA / pending BA from eviction.
+    Slot slot = {};
+    slot.active = true;
+    slot.channel = 149;
+    memcpy(slot.mac, firstMac, sizeof(firstMac));
+    assert(!slot.hasRecentTraffic(5000000ULL));
+    slot.rxBa[0].pending = true;
+    assert(slot.hasRecentTraffic(5000000ULL));
+    slot.rxBa[0].pending = false;
+    slot.rxBa[0].active = true;
+    slot.rxBa[0].setupUS = 4500000ULL;
+    assert(slot.hasRecentTraffic(5000000ULL));
+    assert(slot.stickyForOtherPeer(149, 5000000ULL));
+    assert(!slot.hasRecentTraffic(4500000ULL + Slot::stickyGraceUS));
+    slot.rxBa[0].active = false;
+    slot.ba.request(1, 5000000ULL);
+    assert(slot.hasRecentTraffic(5000000ULL));
+}
+
 int main()
 {
     testBaActionAndState();
@@ -1022,6 +1136,7 @@ int main()
     testWireFormat();
     testLifecycle();
     testFailureSteps();
+    testRxBaRecoveryAndSticky();
 }
 """
 with tempfile.TemporaryDirectory(prefix="mtk-awdl-wcid-test-") as path:

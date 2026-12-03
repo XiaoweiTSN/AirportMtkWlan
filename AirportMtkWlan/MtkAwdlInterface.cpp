@@ -14,6 +14,8 @@ OSDefineMetaClassAndStructors(MtkAWDLInterface, IO80211AWDLProtocol)
 
 extern "C" {
 OSObject *nativePeerManager(IO80211SkywalkInterface *) __asm__("__ZN23IO80211SkywalkInterface14getPeerManagerEv");
+void nativeSetLastUnicastTxLinkActivity(OSObject *, uint64_t) __asm__("__ZN18IO80211PeerManager28setLastUnicastTxLinkActivityEy");
+void nativeSetLastUnicastRxLinkActivity(OSObject *, uint64_t) __asm__("__ZN18IO80211PeerManager28setLastUnicastRxLinkActivityEy");
 OSObject *nativeFindAwdlPeer(OSObject *, uint8_t *) __asm__("__ZN22IO80211AWDLPeerManager12findAWDLPeerEPh");
 const uint8_t *nativeGetPeerMac(OSObject *) __asm__("__ZN11IO80211Peer13getMacAddressEv");
 const char *nativeGetPeerHostname(OSObject *) __asm__("__ZN15IO80211AWDLPeer11getHostnameEv");
@@ -109,7 +111,10 @@ IOReturn MtkAWDLInterface::getCHANNEL(apple80211_channel_data *data)
     memset(data, 0, sizeof(*data));
     data->version = APPLE80211_VERSION;
     data->channel.version = APPLE80211_VERSION;
-    const uint8_t ch = activeChannel ? activeChannel : 6;
+    const uint8_t ch = activeChannel ? activeChannel :
+        (visiting && transitionChannel) ? transitionChannel :
+        currentSessionPlan.dataChannel ? currentSessionPlan.dataChannel :
+        infraChannel ? infraChannel : 6;
     data->channel.channel = ch;
     data->channel.flags = APPLE80211_C_FLAG_20MHZ |
         ((ch <= 14) ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ);
@@ -143,7 +148,7 @@ IOReturn MtkAWDLInterface::getSTATE(apple80211_state_data *data)
         return kIOReturnBadArgument;
     memset(data, 0, sizeof(*data));
     data->version = APPLE80211_VERSION;
-    data->state = activeChannel ? IEEE80211_S_RUN : IEEE80211_S_INIT;
+    data->state = (activeChannel || visiting || ipv6Enabled) ? IEEE80211_S_RUN : IEEE80211_S_INIT;
     return record(__func__, kIOReturnSuccess);
 }
 
@@ -708,6 +713,9 @@ MtkAWDLInterface::PeerObservation &MtkAWDLInterface::recordPeer(
     const uint8_t *frame, size_t length, uint32_t channel, int32_t rssi, uint64_t now, bool &hasSchedule)
 {
     const auto *source = frame + 10;
+    auto peerHeardUS = [](const PeerObservation &p) {
+        return p.lastFrameUS > p.lastDataRxUS ? p.lastFrameUS : p.lastDataRxUS;
+    };
     PeerObservation *entry = &observedPeers[0];
     for (auto &candidate : observedPeers) {
         if (candidate.frames && candidate.channel == channel &&
@@ -715,7 +723,7 @@ MtkAWDLInterface::PeerObservation &MtkAWDLInterface::recordPeer(
             entry = &candidate;
             break;
         }
-        if (candidate.lastFrameUS < entry->lastFrameUS)
+        if (peerHeardUS(candidate) < peerHeardUS(*entry))
             entry = &candidate;
     }
     if (!entry->frames || entry->channel != channel ||
@@ -851,11 +859,16 @@ void MtkAWDLInterface::reviewPeers(uint64_t now)
             matched = &entry;
             ++matches;
         }
-        char key[32], text[160];
+        char key[32], seqBuf[64], text[224];
+        const auto radio = buildRadioProfile();
+        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+        MtkAwdl::formatPeerSequenceSummary(entry.sync.channels, entry.sync.opClasses, seqBuf, sizeof(seqBuf));
         snprintf(key, sizeof(key), "MtkAwdlPeerCandidate%u", slot);
-        snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x chan=%u frames=%u sync=%u arpa=%u native=%s age_ms=%llu",
+        snprintf(text, sizeof(text),
+                 "%02x:%02x:%02x:%02x:%02x:%02x chan=%u cls=%s frames=%u sync=%u seq=%s arpa=%u native=%s age_ms=%llu",
                  entry.address[0], entry.address[1], entry.address[2], entry.address[3], entry.address[4],
-                 entry.address[5], entry.channel, entry.frames, entry.schedules, unsigned(entry.arpa),
+                 entry.address[5], entry.channel, MtkAwdl::peerLocalityName(cls.locality),
+                 entry.frames, entry.schedules, seqBuf, unsigned(entry.arpa),
                  nameMatched ? "matched" : name && *name ? "different-name" :
                  sameAddress ? "unnamed" : fresh ? "not-found" : "stale",
                  static_cast<unsigned long long>(age / 1000));
@@ -902,8 +915,13 @@ void MtkAWDLInterface::observePeerTiming(const uint8_t *frame, size_t length, ui
     }
     // Keep discovery observations from the visit independent of home-channel calibration.
     if (visiting) {
-        if (activeChannel && channel == activeChannel && hasSchedule) {
-            // Peer just transmitted on the away channel, so it is awake in its AW right now.
+        const auto radio = buildRadioProfile();
+        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+        if (cls.isSameChannel())
+            return;
+        if (activeChannel && channel == activeChannel && hasSchedule &&
+            currentSessionPolicy.allowAwayForPeer(cls.locality)) {
+            // Off-channel peer just transmitted on the away channel, so it is awake in its AW right now.
             // Reply promptly with a clock-synchronized PSF + MIF (at most once per EAW).
             const bool needSyncReply = !visitAnnouncedSynced ||
                 now < visitLastSyncedAnnounceUS ||
@@ -1046,15 +1064,17 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
     bool allowed = false;
     uint8_t home = 0;
     const uint8_t channel = controller->getAwdlChannel(allowed, &home, &transitionChannel);
-    if (home || (visiting && channel == infraChannel && allowed)) {
+    if (home || (visiting && channel == infraChannel)) {
         if (home && !visiting) homeAnnouncements = announcements;
         if (!home) announcements = homeAnnouncements;
         visiting = home != 0;
-        if (activeChannel != channel) {
-            activeChannel = channel;
-            setProperty("MtkAwdlActiveChannel", channel, 32);
-            if (visiting && channel) {
+        const uint8_t next = allowed ? channel : 0;
+        if (activeChannel != next) {
+            activeChannel = next;
+            setProperty("MtkAwdlActiveChannel", next, 32);
+            if (visiting && next) {
                 announcements = {};
+                dataPause = {};
                 visitLastSyncedAnnounceUS = 0;
                 visitAnnouncedSynced = false;
             }
@@ -1062,15 +1082,19 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
         return;
     }
     visiting = false;
-    if (infraChannel != channel) {
+    infraAllowed = allowed;
+    const bool infraChanged = infraChannel != channel;
+    if (infraChanged) {
         infraChannel = channel;
         setProperty("MtkAwdlInfraChannel", channel, 32);
     }
     const uint8_t next = allowed ? channel : 0;
-    if (next == activeChannel)
+    if (next == activeChannel && !infraChanged)
         return;
 
     activeChannel = next;
+    currentSessionPlan = {};
+    currentSessionPolicy = {};
     for (auto &entry : observedPeers)
         entry = PeerObservation{};
     for (unsigned slot = 0; slot < peerObservationLimit; ++slot) {
@@ -1258,11 +1282,11 @@ void MtkAWDLInterface::announcementTimerFired(OSObject *owner, IOTimerEventSourc
     auto now = clockUS();
     if (controller && mtk_awdl_diagnostics_enabled()) {
         interface->refreshChannel(controller);
+        interface->publishCompletions(controller);
         interface->syncIPv6State(controller);
         interface->syncHardwareMac(controller);
         interface->reviewPeers(now);
         interface->publishWindowState(now);
-        interface->publishCompletions(controller);
         now = clockUS();
         interface->syncInterfaceDataStats(now);
         interface->syncNeighbors(now);
@@ -1315,6 +1339,15 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
     apple80211_awdl_sync_enabled request = {};
     IOLockLock(configurationLock);
     configuration.readSyncEnabled(&request);
+    // In OffChannelSession with allowHomeData == false (Strategy B AwayOnly, 2.4G->5G, or DFS),
+    // keep home gaps 100% silent for infra Wi-Fi instead of transmitting contradictory PSF/MIF
+    // frames whose TLV 18 marks home slots unavailable (0).
+    if (!visiting && currentSessionPlan.policy.mode == MtkAwdl::SessionMode::OffChannelSession &&
+        !currentSessionPlan.allowHomeData) {
+        announcements.defer(useMI, nowUS, 50000);
+        IOLockUnlock(configurationLock);
+        return;
+    }
 
     const auto state = windowState(nowUS);
     const bool inWindow = state == WindowState::Eligible;
@@ -1332,12 +1365,42 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         announcementEpochUS = nowUS;
     MtkAwdl::AnnouncementTiming timing;
     timing.localEpochUS = announcementEpochUS;
-    timing.channelWidthMhz = visiting ? 20 : (lastCompletions.radioBw >= 40 ? lastCompletions.radioBw : 20);
+    const uint8_t homeWidthMhz = lastCompletions.radioBw >= 40 ? lastCompletions.radioBw : 20;
+    const uint8_t awayWidthMhz = lastCompletions.awayBw >= 40 ? lastCompletions.awayBw : 20;
+    timing.channelWidthMhz = visiting ? awayWidthMhz : homeWidthMhz;
     if (visiting) {
+        const auto radio = buildRadioProfile();
+        bool awayPeerOffChannel = false;
+        bool awayPeerHasTraffic = false;
         const auto *awayPeer = MtkAwdl::selectVisitAnnouncementPeer(
             observedPeers, activeChannel, source, lastCompletions.awayAck, heldVisit,
             nowUS, ItlAWDL::kPeerScheduleStaleUS);
+        if (!awayPeer && currentSessionPlan.policy.mode == MtkAwdl::SessionMode::OffChannelSession) {
+            // We may arrive on the away social channel (e.g. 149) immediately after hearing
+            // a dominant-social schedule on home (e.g. 157), before the first away Action RX.
+            // Reuse that peer's global AWDL election & AW clock so our very first away PSF/MIF
+            // is already synchronized with the peer's master and TSF phase.
+            for (const auto &entry : observedPeers) {
+                if (!entry.frames || !entry.lastScheduleUS ||
+                    nowUS < entry.lastScheduleUS ||
+                    nowUS - entry.lastScheduleUS >= ItlAWDL::kPeerScheduleStaleUS ||
+                    !MtkAwdl::sequenceContains(entry.sync.channels, activeChannel))
+                    continue;
+                if (!awayPeer || entry.lastScheduleUS > awayPeer->lastScheduleUS)
+                    awayPeer = &entry;
+            }
+        }
         if (awayPeer) {
+            const auto cls = MtkAwdl::classifyPeer(observedPeers, awayPeer->address, radio, nowUS);
+            awayPeerOffChannel = cls.isOffChannel();
+            awayPeerHasTraffic = (awayPeer->lastDataRxUS && nowUS >= awayPeer->lastDataRxUS &&
+                nowUS - awayPeer->lastDataRxUS < MtkAwdl::visitPeerFreshUS) ||
+                (lastCompletions.awayAck.matches(awayPeer->address, activeChannel) &&
+                 nowUS >= lastCompletions.awayAck.timeUS &&
+                 nowUS - lastCompletions.awayAck.timeUS < MtkAwdl::visitPeerFreshUS) ||
+                (heldVisit.matches(awayPeer->address, activeChannel) &&
+                 nowUS >= heldVisit.timeUS &&
+                 nowUS - heldVisit.timeUS < MtkAwdl::peerTxHoldUS);
             if (awayPeer->election.heardUS && nowUS >= awayPeer->election.heardUS &&
                 nowUS - awayPeer->election.heardUS < ItlAWDL::kPeerScheduleStaleUS)
                 timing.peer = &awayPeer->election;
@@ -1347,6 +1410,20 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
                 visitSchedule.note(awayPeer->sync, awayPeer->lastScheduleUS, activeChannel);
                 timing.clock = &visitSchedule;
                 timing.sync = &awayPeer->sync;
+            }
+        }
+        if (currentSessionPlan.tlv18.valid) {
+            timing.tlv18 = &currentSessionPlan.tlv18;
+        } else {
+            const bool fullAway = awayPeerOffChannel && awayPeerHasTraffic;
+            if (infraAllowed && infraChannel && infraChannel != activeChannel && !fullAway) {
+                timing.homeChannel = infraChannel;
+                timing.homeWidthMhz = homeWidthMhz;
+                timing.awayTlv18 = awayPeerOffChannel
+                    ? MtkAwdl::AwayTlv18Mode::MatchPeerWithHome
+                    : MtkAwdl::AwayTlv18Mode::MinimalSocialWithHome;
+            } else {
+                timing.awayTlv18 = MtkAwdl::AwayTlv18Mode::FullAway;
             }
         }
     } else {
@@ -1367,6 +1444,31 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         }
         if (!timing.sync && latestSync)
             timing.sync = &latestSync->sync;
+        if ((!timing.clock || !timing.clock->fresh(nowUS)) && latestSync &&
+            latestSync->lastScheduleUS && nowUS >= latestSync->lastScheduleUS &&
+            nowUS - latestSync->lastScheduleUS < ItlAWDL::kPeerScheduleStaleUS) {
+            // AWDL AW counter & TSF phase are global across channels; if the freshest
+            // sync from timingPeer arrived on an away channel (e.g. 149), use it on home
+            // so we never broadcast an unsynchronized local AW clock while following its master.
+            visitSchedule.reset();
+            visitSchedule.note(latestSync->sync, latestSync->lastScheduleUS, activeChannel);
+            timing.clock = &visitSchedule;
+            timing.sync = &latestSync->sync;
+        }
+        if (currentSessionPlan.tlv18.valid) {
+            timing.tlv18 = &currentSessionPlan.tlv18;
+        } else if (currentSessionPlan.policy.mode == MtkAwdl::SessionMode::Discovery) {
+            const auto radio = buildRadioProfile();
+            const uint8_t social5G = radio.preferredSocial5G();
+            if (radio.homeAllowed && radio.is5G() && !radio.homeIs5GSocial() &&
+                radio.offchanEnabled && radio.canVisitSocial(social5G)) {
+                timing.homeChannel = infraChannel;
+                timing.homeWidthMhz = homeWidthMhz;
+                timing.awayChannel = social5G;
+                timing.awayWidthMhz = awayWidthMhz;
+                timing.awayTlv18 = MtkAwdl::AwayTlv18Mode::MinimalSocialWithHome;
+            }
+        }
     }
     const bool awayAirDropBoost = visiting &&
         MtkAwdl::discoveryBoostActive(visitSlots, infraChannel, lastCompletions.offchan2g,
@@ -1454,7 +1556,11 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
     }
     serviceNativeKeepalives(controller, clockUS(), counts.unicastAcks);
     lastCompletions.awayAck = counts.awayAck;
+    lastCompletions.offchan = counts.offchan;
     lastCompletions.offchan2g = counts.offchan2g;
+    lastCompletions.visitsAvailable = counts.visitsAvailable;
+    lastCompletions.radioBw = counts.radioBw;
+    lastCompletions.awayBw = counts.awayBw;
     if (dataRxSeen != publishedDataRxSeen) {
         publishedDataRxSeen = dataRxSeen;
         setProperty("MtkAwdlIPv6RadioRx", dataRxSeen, 32);
@@ -1648,7 +1754,9 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
     if (!controller || !nativeStarted || !workLoop || !workLoop->inGate())
         return;
     if (visiting) return;
-    if (!activeChannel || !ipv6Enabled) {
+    const bool radioUsable = activeChannel != 0 ||
+        (infraChannel != 0 && !infraAllowed && lastCompletions.visitsAvailable);
+    if (!radioUsable || !ipv6Enabled) {
         if (hardwareMacActive && controller->setAwdlMacAddress(nullptr, false) == kIOReturnSuccess) {
             hardwareMacActive = false;
             appliedHardwareMac = 0;
@@ -1672,6 +1780,57 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
     setProperty("MtkAwdlDevActive", hardwareMacActive);
 }
 
+MtkAwdl::MacRadioProfile MtkAWDLInterface::buildRadioProfile() const
+{
+    MtkAwdl::MacRadioProfile radio{};
+    radio.homeChannel = infraChannel;
+    radio.homeWidthMhz = lastCompletions.radioBw >= 40 ? lastCompletions.radioBw : 20;
+    radio.homeAllowed = infraAllowed;
+    radio.offchanEnabled = lastCompletions.offchan;
+    radio.allow2GVisits = lastCompletions.offchan2g;
+    return radio;
+}
+
+void MtkAWDLInterface::updateSessionState(const MtkAwdl::MacRadioProfile &radio,
+                                          const MtkAwdl::SessionPlan &plan,
+                                          uint64_t now)
+{
+    const auto &policy = plan.policy;
+    if (sessionStatePublished &&
+        publishedSessionMode == policy.mode &&
+        publishedSessionChannel == policy.activeChannel &&
+        publishedSessionWidth == policy.activeWidthMhz &&
+        publishedAllowHomeData == plan.allowHomeData)
+        return;
+    const auto prevMode = publishedSessionMode;
+    const bool modeChanged = !sessionStatePublished || prevMode != policy.mode ||
+        publishedSessionChannel != policy.activeChannel ||
+        publishedSessionWidth != policy.activeWidthMhz;
+    publishedSessionMode = policy.mode;
+    publishedSessionChannel = policy.activeChannel;
+    publishedSessionWidth = policy.activeWidthMhz;
+    publishedAllowHomeData = plan.allowHomeData;
+    sessionStatePublished = true;
+    char state[192];
+    snprintf(state, sizeof(state),
+             "mode=%s ch=%u/%u homeData=%u home=%u/%u(%s) allowed=%u visits=%u",
+             MtkAwdl::sessionModeName(policy.mode),
+             unsigned(policy.activeChannel), unsigned(policy.activeWidthMhz),
+             unsigned(plan.allowHomeData),
+             unsigned(radio.homeChannel), unsigned(radio.homeWidthMhz),
+             MtkAwdl::radioBandName(radio.band()), unsigned(radio.homeAllowed),
+             unsigned(policy.allowOffchanVisits));
+    setProperty("MtkAwdlSessionState", state);
+    if (modeChanged) {
+        const char *tag = policy.mode == MtkAwdl::SessionMode::HomeSession ? "HOME" :
+            policy.mode == MtkAwdl::SessionMode::OffChannelSession ? "AWAY" :
+            policy.mode == MtkAwdl::SessionMode::HomeOnly ? "ONLY" : "DISC";
+        sessionTrace.log(now, tag, policy.activeChannel, policy.activeWidthMhz,
+                         unsigned(plan.allowHomeData));
+        setProperty("MtkAwdlSessionTrace", sessionTrace.text);
+    }
+}
+
 void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *slots, bool boost, uint64_t now)
 {
     nextPeerVisitUS = 0;
@@ -1688,13 +1847,81 @@ void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *
             heldVisit.timeUS = head.queuedUS;
         }
     }
+    const auto radio = buildRadioProfile();
+    MtkAwdl::VisitIntent intent{};
+    bool homeSessionRecent = false;
+    bool homeSessionLive = false;
+    bool awayIdlePeerOnly = false;
+    if (radio.homeAllowed && lastCompletions.peerWcidActive &&
+        lastCompletions.peerChannel == infraChannel &&
+        lastCompletions.peerLastDataAckUS && now >= lastCompletions.peerLastDataAckUS &&
+        now - lastCompletions.peerLastDataAckUS < MtkAwdl::sessionHomeGraceUS &&
+        MtkAwdl::classifyPeer(observedPeers, lastCompletions.peerMac, radio, now).isSameChannel()) {
+        homeSessionRecent = true;
+        if (now - lastCompletions.peerLastDataAckUS < MtkAwdl::sessionHomeYieldUS)
+            homeSessionLive = true;
+    }
+    for (const auto &entry : observedPeers) {
+        if (!entry.frames || !entry.channel)
+            continue;
+        const auto cls = MtkAwdl::classifyPeer(observedPeers, entry.address, radio, now);
+        if (radio.homeAllowed && entry.channel == infraChannel && cls.isSameChannel() &&
+            entry.lastDataRxUS && now >= entry.lastDataRxUS &&
+            now - entry.lastDataRxUS < MtkAwdl::sessionHomeGraceUS) {
+            homeSessionRecent = true;
+            if (now - entry.lastDataRxUS < MtkAwdl::sessionHomeYieldUS)
+                homeSessionLive = true;
+        }
+        if (cls.isOffChannel())
+            awayIdlePeerOnly = true;
+    }
+    if (!homeSessionLive && radio.homeAllowed && !visiting && dataQueued) {
+        if (const auto *dst = queuedUnicastPeer()) {
+            if (MtkAwdl::classifyPeer(observedPeers, dst, radio, now).isSameChannel())
+                homeSessionRecent = homeSessionLive = true;
+        }
+    }
     const auto peer = MtkAwdl::activeVisitPeer(observedPeers, infraChannel, lastCompletions.offchan2g,
-                                               lastCompletions.awayAck, heldVisit, now);
+                                               lastCompletions.awayAck, heldVisit, now, infraAllowed);
     if (peer.mask) {
         const auto lead = MtkAwdl::visitEntryLead(0, infraChannel, peer.channel);
         nextPeerVisitUS = peer.nextRun(now, lead).enterUS;
     }
-    const MtkAwdl::VisitIntent intent{peer, urgentUntil, urgentChannel, boost};
+    const bool awaySessionActive = peer.mask != 0 || (urgentChannel && now < urgentUntil);
+    const bool homeSessionActive = awaySessionActive ? homeSessionLive : homeSessionRecent;
+    const uint8_t awayTarget = peer.mask ? peer.channel : urgentChannel;
+    const uint8_t awayTargetWidth = peer.mask ? peer.widthMhz : 20;
+    const uint8_t *awayPeerSync = peer.mask ? peer.channels : nullptr;
+    if (!awayPeerSync && awaySessionActive && awayTarget && heldVisit.channel == awayTarget) {
+        uint64_t bestUS = 0;
+        for (const auto &entry : observedPeers) {
+            if (!entry.frames || !entry.lastScheduleUS ||
+                memcmp(entry.address, heldVisit.address, 6) ||
+                now < entry.lastScheduleUS ||
+                now - entry.lastScheduleUS >= MtkAwdl::sessionPeerFreshUS ||
+                !MtkAwdl::sequenceContains(entry.sync.channels, awayTarget))
+                continue;
+            if (entry.lastScheduleUS > bestUS) {
+                bestUS = entry.lastScheduleUS;
+                awayPeerSync = entry.sync.channels;
+            }
+        }
+    }
+    currentSessionPlan = MtkAwdl::buildSessionPlan(
+        radio, homeSessionActive, awaySessionActive, awayTarget, awayIdlePeerOnly,
+        awayTargetWidth, awayPeerSync);
+    currentSessionPolicy = currentSessionPlan.policy;
+    intent.peer = peer;
+    intent.urgentUntil = urgentUntil;
+    intent.urgentChannel = urgentChannel;
+    intent.discoveryBoost = boost;
+    intent.sessionMode = currentSessionPlan.policy.mode;
+    intent.dataChannel = currentSessionPlan.dataChannel;
+    intent.dataWidthMhz = currentSessionPlan.dataWidthMhz;
+    intent.allowHomeData = currentSessionPlan.allowHomeData;
+    intent.minHomeGapMs = currentSessionPlan.minHomeGapMs;
+    intent.suppressHomeBusyBlock = currentSessionPlan.suppressHomeBusyBlock;
+    updateSessionState(radio, currentSessionPlan, now);
     controller->serviceAwdlSlots(slots, &intent);
 }
 
@@ -1718,8 +1945,9 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
     if (!controller || !nativeStarted || !configurationLock || !workLoop || !workLoop->inGate())
         return;
     const bool enabled = serviceVisitPlan(controller);
-    const bool want = dataLinkGrace.shouldRun(activeChannel != 0 || visiting, enabled,
-                                             ipv6Enabled, clockUS());
+    const bool radioUsable = activeChannel != 0 || visiting ||
+        (infraChannel != 0 && !infraAllowed && lastCompletions.visitsAvailable);
+    const bool want = dataLinkGrace.shouldRun(radioUsable, enabled, ipv6Enabled, clockUS());
     if (want && !ipv6Enabled) {
         if (!dataFrames)
             dataFrames = static_cast<DataFrame *>(IOMalloc(sizeof(DataFrame) * dataCapacity));
@@ -1836,6 +2064,20 @@ void MtkAWDLInterface::syncInterfaceDataStats(uint64_t nowUS)
     stats->rxUnicast = rxUcast;
     stats->rxMulticast = rxMcast;
     (void)nativeUpdateInterfaceDataStats(this, stats);
+    // Keep IO80211AWDLPeerManager::monitorAWDLState link-activity timestamps
+    // fresh while unicast traffic flows over our Skywalk data path; otherwise
+    // monitorAWDLState sees tx_idle_time/rx_idle_time grow monotonically and
+    // disables awdl0 once Bonjour discovery stops (~36 s into a transfer).
+    if (txUcast > reportedTxUnicast || rxUcast > reportedRxUnicast) {
+        auto *manager = nativePeerManager(this);
+        if (manager && strcmp(manager->getMetaClass()->getClassName(), "IO80211AWDLPeerManager") == 0) {
+            const uint64_t absNow = mach_absolute_time();
+            if (txUcast > reportedTxUnicast)
+                nativeSetLastUnicastTxLinkActivity(manager, absNow);
+            if (rxUcast > reportedRxUnicast)
+                nativeSetLastUnicastRxLinkActivity(manager, absNow);
+        }
+    }
     reportedTxUnicast = txUcast;
     reportedTxMulticast = txMcast;
     reportedRxUnicast = rxUcast;
@@ -2044,16 +2286,26 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         if (!counts.visitsAvailable || (head.bytes[0] & 1)) return false;
         if (memcmp(cachedDst, head.bytes, sizeof(cachedDst))) {
             preferred = MtkAwdl::peerTxChannel(observedPeers, head.bytes, infraChannel,
-                                               activeChannel, counts.offchan2g, now);
+                                               activeChannel, counts.offchan2g, now, infraAllowed);
             memcpy(cachedDst, head.bytes, sizeof(cachedDst));
         }
-        if (!MtkAwdl::holdPeerTx(preferred, activeChannel, head.queuedUS, now)) return false;
+        const bool peerOnHomeNow = !visiting && activeChannel == infraChannel &&
+            !memcmp(head.bytes, timingPeer, sizeof(timingPeer)) &&
+            windowEvidence.reliable() && peerSchedule.timingUsable(now, false) &&
+            !peerSchedule.shouldPauseData(now, 6000ULL, kDataResumeLateUS);
+        const bool holdWindowOpen = now - head.queuedUS < MtkAwdl::peerTxHoldUS;
+        const auto decision = MtkAwdl::evaluateTxGate(
+            currentSessionPlan, counts.visitsAvailable, visiting, activeChannel,
+            infraChannel, preferred, peerOnHomeNow, holdWindowOpen);
+        if (decision.action != MtkAwdl::TxGateAction::HoldForChannel || !decision.targetChannel)
+            return false;
         if (!head.heldForChannel)
             setProperty("MtkAwdlOffchanTxHeld", ++offchanTxHeld, 32);
-        head.heldForChannel = preferred;
-        if (preferred != infraChannel && (urgentChannel != preferred ||
-                                          urgentUntil != head.queuedUS + MtkAwdl::peerTxHoldUS)) {
-            urgentChannel = preferred;
+        head.heldForChannel = decision.targetChannel;
+        if (decision.targetChannel != infraChannel &&
+            (urgentChannel != decision.targetChannel ||
+             urgentUntil != head.queuedUS + MtkAwdl::peerTxHoldUS)) {
+            urgentChannel = decision.targetChannel;
             urgentUntil = head.queuedUS + MtkAwdl::peerTxHoldUS;
             serviceVisitPlan(controller);
         }
@@ -2075,7 +2327,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const bool activeBa = peerOnActiveChannel &&
         counts.peerBaState == MtkAwdl::PeerBaState::Active &&
         (!counts.peerFixedBa || rateIdx >= 6);
-    const bool wideBa = !visiting && activeBa &&
+    const bool wideBa = (!visiting || counts.offchanNormalSwitch) && activeBa &&
         (!counts.peerFixedBa || rateIdx >= 7) && counts.peerBw > 20;
     const bool fast80Ba = wideBa && counts.peerBw == 80 && !counts.peerFixedBa;
     const bool amsduBa = activeBa && counts.peerBaAmsdu && !counts.peerFixedBa;

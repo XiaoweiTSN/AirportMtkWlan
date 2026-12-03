@@ -19,11 +19,14 @@ mwx_offchan_publish(struct mwx_softc *sc)
     char stats[448];
     snprintf(stats, sizeof(stats),
         "en=%u 2g=%u dwellMs=%u homeMs=%u enters=%u returns=%u fails=%u pmFail=%u lastErr=%u "
-        "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u rx=%u tx=%u state=%s paused=%u "
+        "enterUs=%u/%u/%u retUs=%u/%u/%u cur=%u awayBw=%u rx=%u tx=%u state=%s mode=%s hd=%u paused=%u "
         "rxOpen=%u actionRx=%u localDataRx=%u dataAck=%u dataFail=%u boost=%u peerAlign=%u sweep=%u peerVis=%u",
         v.enabled, v.twoGHz, v.dwellMs, v.homeMs, v.enters, v.returns, v.fails, v.pmFail, v.lastErr,
         v.enterTime.minimum, v.enterTime.last, v.enterTime.maximum, v.returnTime.minimum,
-        v.returnTime.last, v.returnTime.maximum, v.physical(), v.rx, v.tx, names[unsigned(v.phase)], v.paused,
+        v.returnTime.last, v.returnTime.maximum, v.physical(), unsigned(v.awayWidthMhz()),
+        v.rx, v.tx, names[unsigned(v.phase)],
+        MtkAwdl::sessionModeName(v.sessionMode),
+        unsigned(v.allowHomeData), v.paused,
         v.openUnicast, v.actionRx, v.localDataRx, v.dataAck, v.dataFailed,
         v.discoveryBoost, v.peerAligned(mwx_now_us()), v.sweepVisits, v.peerVisits);
     sc->sc_offchan_published_rx = v.rx;
@@ -53,7 +56,7 @@ mwx_offchan_stop_barrier(struct mwx_softc *sc)
         auto &v = sc->sc_offchan;
         bzero(v.slots, sizeof(v.slots));
         v.syncEnabled = false;
-        v.lastAwayData = v.urgentUntil = 0;
+        v.lastAwayData = v.urgentUntil = v.homeBusyUntil = 0;
         if (v.phase == Phase::Home) return kIOReturnSuccess;
         mwx_offchan_cancel(sc);
         auto *ih = static_cast<pci_intr_handle_t>(sc->sc_ih);
@@ -205,6 +208,40 @@ struct MwxVisitRadio {
     }
 };
 
+static MwxOffchannel::Channel
+mwx_offchan_resolve_channel(struct mwx_softc *sc, uint8_t primary, uint8_t desiredMhz,
+                            bool requireNormalSwitch = true)
+{
+    const MwxOffchannel::Channel narrow{primary, CMD_CBW_20MHZ, primary};
+    if ((requireNormalSwitch && !sc->sc_offchan.normalSwitch) ||
+        primary < 36 || desiredMhz <= 20 || sc->sc_awdl_max_bw <= 20)
+        return narrow;
+    const uint8_t maxBw = desiredMhz < sc->sc_awdl_max_bw ? desiredMhz : sc->sc_awdl_max_bw;
+    auto subchannelsValid = [&](uint8_t center, int edge) {
+        constexpr int channelLimit = int(sizeof(sc->sc_ic.ic_channels) / sizeof(sc->sc_ic.ic_channels[0]));
+        for (int sub = int(center) - edge; sub <= int(center) + edge; sub += 4) {
+            if (sub < 36 || sub >= channelLimit)
+                return false;
+            const auto &ch = sc->sc_ic.ic_channels[sub];
+            if (ch.ic_freq != 5000 + 5 * sub ||
+                (ch.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE)))
+                return false;
+        }
+        return true;
+    };
+    if (maxBw >= 80) {
+        const uint8_t center80 = primary == 149 ? 155 : primary == 44 ? 42 : 0;
+        if (center80 && subchannelsValid(center80, 6))
+            return {primary, CMD_CBW_80MHZ, center80};
+    }
+    if (maxBw >= 40) {
+        const uint8_t center40 = primary == 149 ? 151 : primary == 44 ? 46 : 0;
+        if (center40 && subchannelsValid(center40, 2))
+            return {primary, CMD_CBW_40MHZ, center40};
+    }
+    return narrow;
+}
+
 static void
 mwx_offchan_task(void *arg)
 {
@@ -219,8 +256,9 @@ mwx_offchan_task(void *arg)
         auto &v = sc->sc_offchan;
         MwxOffchannel::Channel home{v.home, 0, v.home};
         mwx_node_chan_width(sc->sc_ic.ic_bss, &home.width, &home.center);
+        const auto visitChannel = mwx_offchan_resolve_channel(sc, visit.channel, visit.widthMhz);
         MwxVisitRadio radio{sc};
-        v.visit(radio, home, visit);
+        v.visit(radio, home, visit, visitChannel);
         if (!v.enabled) mwx_offchan_release_filter(sc);
         if (sc->sc_offchan_stop) {
             sc->sc_offchan_stop = false;
@@ -266,19 +304,39 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
     const bool wasAligned = v.alignedVisit;
     const bool wasBoosted = v.discoveryBoost;
     const bool hadPeer = v.peer.mask != 0;
+    const auto prevMode = v.sessionMode;
+    const bool prevAllowHomeData = v.allowHomeData;
     v.urgentChannel = intent && mwx_offchan_allowed(sc, intent->urgentChannel) ? intent->urgentChannel : 0;
     v.urgentUntil = intent ? intent->urgentUntil : 0;
     v.peer = intent ? intent->peer : MtkAwdl::VisitPeerWindow{};
     if (v.peer.mask && !mwx_offchan_allowed(sc, v.peer.channel)) v.peer = {};
     v.discoveryBoost = intent && intent->discoveryBoost;
+    v.sessionMode = intent ? intent->sessionMode : MtkAwdl::SessionMode::Discovery;
+    v.dataChannel = intent ? intent->dataChannel : 0;
+    v.dataWidthMhz = intent ? intent->dataWidthMhz : 20;
+    v.allowHomeData = intent ? intent->allowHomeData : true;
+    v.minHomeGapMs = intent ? intent->minHomeGapMs : 100;
+    v.suppressHomeBusyBlock = intent ? intent->suppressHomeBusyBlock : false;
     if (wasBoosted != v.discoveryBoost || hadPeer != (v.peer.mask != 0) ||
+        prevMode != v.sessionMode || prevAllowHomeData != v.allowHomeData ||
         ((v.rx != sc->sc_offchan_published_rx || v.tx != sc->sc_offchan_published_tx) &&
          now - sc->sc_offchan_published_us >= 100000))
         mwx_offchan_publish(sc);
     if (!slots || !v.enabled) {
         v.urgentChannel = v.lastAwayChannel = 0;
         v.lastSweepBoosted = false;
+        v.sessionMode = MtkAwdl::SessionMode::Discovery;
+        v.dataChannel = 0;
+        v.dataWidthMhz = 20;
+        v.allowHomeData = true;
+        v.minHomeGapMs = 100;
+        v.suppressHomeBusyBlock = false;
         bzero(v.slots, sizeof(v.slots));
+        mwx_offchan_cancel(sc);
+        return;
+    }
+    if (v.sessionMode == MtkAwdl::SessionMode::HomeOnly ||
+        v.sessionMode == MtkAwdl::SessionMode::HomeSession) {
         mwx_offchan_cancel(sc);
         return;
     }
@@ -303,7 +361,9 @@ void MtkMwx::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *
         }
         return;
     }
-    auto home = sc->sc_awdl_tx_channel;
+    // Use the associated physical channel (even on DFS where sc_awdl_tx_channel == 0)
+    // so off-channel visits can depart from and return to a DFS home channel.
+    auto home = sc->sc_awdl_assoc_channel ? sc->sc_awdl_assoc_channel : sc->sc_awdl_tx_channel;
     if (home != v.home) {
         v.home = home;
         v.homeSince = now;

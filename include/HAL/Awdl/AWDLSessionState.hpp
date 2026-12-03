@@ -1,0 +1,554 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+namespace MtkAwdl {
+
+constexpr uint64_t sessionPeerEvidenceUS = 15000000;
+constexpr uint64_t sessionPeerFreshUS = 3000000;
+constexpr uint64_t sessionHomeStickyUS = 5000000;
+constexpr uint64_t sessionHomeGraceUS = 3000000;
+constexpr uint64_t sessionHomeYieldUS = 1500000;
+
+enum class RadioBand : uint8_t { None, Band2G, Band5G };
+
+inline RadioBand channelBand(uint8_t channel)
+{
+    if (channel >= 1 && channel <= 14) return RadioBand::Band2G;
+    if (channel >= 36 && channel <= 177) return RadioBand::Band5G;
+    return RadioBand::None;
+}
+
+inline const char *radioBandName(RadioBand band)
+{
+    switch (band) {
+        case RadioBand::Band5G: return "5G";
+        case RadioBand::Band2G: return "2G";
+        default: return "none";
+    }
+}
+
+inline uint8_t opClassWidthMhz(uint8_t opClass)
+{
+    if (opClass == 128) return 80;
+    if (opClass == 129) return 160;
+    if (opClass == 83 || opClass == 84 || opClass == 116 || opClass == 117 ||
+        opClass == 126 || opClass == 127)
+        return 40;
+    return opClass ? 20 : 0;
+}
+
+inline bool isSocial5G(uint8_t channel) { return channel == 149 || channel == 44; }
+inline bool isSocial2G(uint8_t channel) { return channel == 6; }
+
+inline bool sequenceContains(const uint8_t (&channels)[16], uint8_t channel)
+{
+    if (!channel) return false;
+    for (uint8_t ch : channels)
+        if (ch == channel) return true;
+    return false;
+}
+
+// Describes the local Mac radio's current association and regulatory capabilities.
+struct MacRadioProfile {
+    uint8_t homeChannel = 0;       // Associated primary channel (0 = standalone/unassociated)
+    uint8_t homeWidthMhz = 20;     // Associated width: 20, 40, or 80
+    bool homeAllowed = false;      // False on DFS / passive / unsupported home channel
+    bool offchanEnabled = false;
+    bool allow2GVisits = false;
+    bool ch149Allowed = true;
+    bool ch44Allowed = true;
+    bool ch6Allowed = true;
+
+    RadioBand band() const { return channelBand(homeChannel); }
+    bool is5G() const { return band() == RadioBand::Band5G; }
+    bool is2G() const { return band() == RadioBand::Band2G; }
+    bool isStandalone() const { return homeChannel == 0; }
+
+    // Home itself is a 5 GHz social channel (149 or 44) -> zero off-channel switching needed.
+    bool homeIs5GSocial() const {
+        return homeAllowed && isSocial5G(homeChannel);
+    }
+
+    // Home is DFS/passive -> cannot run AWDL on home; all peers must use a social channel.
+    bool homeRestricted() const {
+        return homeChannel != 0 && !homeAllowed;
+    }
+
+    bool canVisitSocial(uint8_t ch) const {
+        if (!offchanEnabled || !ch || ch == homeChannel) return false;
+        if (ch == 149) return ch149Allowed;
+        if (ch == 44) return ch44Allowed;
+        if (ch == 6) return allow2GVisits && ch6Allowed;
+        return false;
+    }
+
+    uint8_t preferredSocial5G() const {
+        if (ch149Allowed) return 149;
+        if (ch44Allowed) return 44;
+        return 0;
+    }
+};
+
+// Single source of truth for per-peer channel ownership.
+enum class PeerLocality : uint8_t {
+    Unknown,
+    SameChannel,    // Reachable on Mac's allowed home channel -> NEVER serve data/BA on away visits
+    OffChannel5G,   // Served off-channel on 5 GHz social (149 / 44)
+    OffChannel2G    // Served off-channel on 2.4 GHz social (6)
+};
+
+inline const char *peerLocalityName(PeerLocality locality)
+{
+    switch (locality) {
+        case PeerLocality::SameChannel: return "home";
+        case PeerLocality::OffChannel5G: return "away5g";
+        case PeerLocality::OffChannel2G: return "away2g";
+        default: return "unknown";
+    }
+}
+
+struct PeerClassification {
+    PeerLocality locality = PeerLocality::Unknown;
+    uint8_t preferredChannel = 0;
+    uint8_t preferredWidthMhz = 20;
+    bool dominantSocial = false;
+
+    bool isSameChannel() const { return locality == PeerLocality::SameChannel; }
+    bool isOffChannel() const {
+        return locality == PeerLocality::OffChannel5G || locality == PeerLocality::OffChannel2G;
+    }
+};
+
+// Detect when a peer in AirDrop Data Mode puts the overwhelming majority of its 16-slot
+// schedule on a 5 GHz social channel (e.g. real iPhone 17 / iPad on ch 157 router advertising
+// 149/80x11 + 157/80x4 + 6/20x1). Requires >= 8 social slots and strictly more than home so
+// idle schedules (149x2, 157x6) and Share-Sheet bursts (149x5, 6x1) never false-trigger.
+inline uint8_t dominantSocialChannel(const uint8_t (&channels)[16],
+                                     const uint8_t (&opClasses)[16],
+                                     const MacRadioProfile &radio,
+                                     uint8_t *widthMhzOut = nullptr)
+{
+    if (widthMhzOut) *widthMhzOut = 20;
+    if (!radio.offchanEnabled || radio.homeIs5GSocial())
+        return 0;
+    unsigned homeSlots = 0, ch149Slots = 0, ch44Slots = 0;
+    uint8_t ch149Width = 20, ch44Width = 20;
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint8_t ch = channels[i];
+        if (!ch) continue;
+        const uint8_t bw = opClassWidthMhz(opClasses[i]);
+        if (radio.homeAllowed && ch == radio.homeChannel) {
+            ++homeSlots;
+        } else if (ch == 149 && radio.canVisitSocial(149)) {
+            ++ch149Slots;
+            if (bw > ch149Width) ch149Width = bw;
+        } else if (ch == 44 && radio.canVisitSocial(44)) {
+            ++ch44Slots;
+            if (bw > ch44Width) ch44Width = bw;
+        }
+    }
+    uint8_t bestCh = 0;
+    unsigned bestSlots = 0;
+    uint8_t bestWidth = 20;
+    if (ch149Slots >= ch44Slots && ch149Slots > 0) {
+        bestCh = 149;
+        bestSlots = ch149Slots;
+        bestWidth = ch149Width;
+    } else if (ch44Slots > 0) {
+        bestCh = 44;
+        bestSlots = ch44Slots;
+        bestWidth = ch44Width;
+    }
+    if (bestCh && bestSlots >= 8 && bestSlots > homeSlots) {
+        if (widthMhzOut) *widthMhzOut = bestWidth >= 80 ? 80 : bestWidth >= 40 ? 40 : 20;
+        return bestCh;
+    }
+    return 0;
+}
+
+inline uint8_t advertisedChannelWidth(const uint8_t (&channels)[16],
+                                      const uint8_t (&opClasses)[16],
+                                      uint8_t targetChannel)
+{
+    uint8_t best = 20;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (channels[i] != targetChannel) continue;
+        const uint8_t bw = opClassWidthMhz(opClasses[i]);
+        if (bw > best) best = bw;
+    }
+    return best >= 80 ? 80 : best >= 40 ? 40 : 20;
+}
+
+// Unified radio session state consumed by visit scheduling, announcements, TX routing, and BA admission.
+// Discovery is 0 so zero-initialized state defaults cleanly to discovery.
+enum class SessionMode : uint8_t {
+    Discovery = 0,      // At home + low-impact social sweeps (minimal social slots advertised)
+    HomeOnly,           // Home is 5G social (149/44) or off-channel disabled -> never leave home
+    HomeSession,        // Active same-channel session on home -> 100% locked to home, all away visits paused
+    OffChannelSession   // Active off-channel session -> aligned to off-channel peer, full away slots
+};
+
+inline const char *sessionModeName(SessionMode mode)
+{
+    switch (mode) {
+        case SessionMode::HomeOnly: return "HomeOnly";
+        case SessionMode::Discovery: return "Discovery";
+        case SessionMode::HomeSession: return "HomeSession";
+        case SessionMode::OffChannelSession: return "OffChannelSession";
+        default: return "Unknown";
+    }
+}
+
+enum class AwayTlv18Mode : uint8_t {
+    MinimalSocialWithHome,  // Discovery: only slots 2 & 10 on away social channel, 14 slots on home
+    MatchPeerWithHome,      // Idle off-channel peer: match its social slots, advertise home on rest
+    FullAway                // Active OffChannelSession: all 16 slots on away channel
+};
+
+struct Tlv18Plan {
+    bool valid = false;
+    uint8_t channels[16] = {};
+    uint8_t widthsMhz[16] = {};  // 0 = unavailable slot (chan=0, opClass=0)
+};
+
+struct SessionPolicy {
+    SessionMode mode = SessionMode::Discovery;
+    AwayTlv18Mode awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
+    uint8_t activeChannel = 0;
+    uint8_t activeWidthMhz = 20;
+    bool allowOffchanVisits = true;
+
+    bool allowAwayForPeer(PeerLocality locality) const {
+        return mode != SessionMode::HomeOnly && mode != SessionMode::HomeSession &&
+            locality != PeerLocality::SameChannel;
+    }
+};
+
+// Single Source of Truth control-plane contract consumed by all executors:
+// announcement builder (TLV 18), TX gate, off-channel scheduler, WCID 14, and BA admission.
+// Pure Single-Track Strategy B: each session owns strictly one data channel — either home
+// (HomeOnly/HomeSession/Discovery) or away (OffChannelSession with allowHomeData == false).
+struct SessionPlan {
+    SessionPolicy policy{};
+    Tlv18Plan tlv18{};                // Unified 16-slot schedule advertised identically on home & away
+    uint8_t dataChannel = 0;          // Primary data-plane channel
+    uint8_t dataWidthMhz = 20;        // Primary data-plane width (20/40/80)
+    bool allowHomeData = true;        // False in OffChannelSession and on DFS/restricted home
+    bool allowAwayVisits = false;     // Mirrors policy.allowOffchanVisits
+    uint16_t minHomeGapMs = 100;      // Minimum home gap between aligned visits
+    bool suppressHomeBusyBlock = false;
+};
+
+enum class TxGateAction : uint8_t {
+    SendNow = 0,
+    HoldForChannel = 1
+};
+
+struct TxGateDecision {
+    TxGateAction action = TxGateAction::SendNow;
+    uint8_t targetChannel = 0;
+};
+
+// Classify a single peer MAC across all recent observations on home and social channels.
+// Requires observation fields: address[6], channel, frames, lastFrameUS, lastScheduleUS, lastDataRxUS, sync.channels[16], sync.opClasses[16].
+template <class Observations>
+PeerClassification classifyPeer(const Observations &peers, const uint8_t *mac,
+                                const MacRadioProfile &radio, uint64_t now)
+{
+    if (!mac || (mac[0] & 1))
+        return {};
+
+    const bool homeUsable = radio.homeAllowed && radio.homeChannel != 0;
+    bool freshHomeData = false;
+    uint64_t homeFrameUS = 0;
+    uint64_t homeScheduleUS = 0;
+    uint64_t newestFreshSchedUS = 0;
+    bool newestFreshSchedHasHome = false;
+    uint8_t newestFreshDominantCh = 0;
+    uint8_t newestFreshDominantBw = 20;
+    uint8_t bestAway5G = 0;
+    uint8_t bestAway5GBw = 20;
+    uint64_t bestAway5GUS = 0;
+    uint8_t bestAway2G = 0;
+    uint64_t bestAway2GUS = 0;
+
+    for (const auto &p : peers) {
+        if (!p.frames || !p.channel || memcmp(p.address, mac, 6))
+            continue;
+        uint64_t heard = p.lastFrameUS > p.lastDataRxUS ? p.lastFrameUS : p.lastDataRxUS;
+        if (p.lastScheduleUS > heard) heard = p.lastScheduleUS;
+        if (!heard || now < heard || now - heard >= sessionPeerEvidenceUS)
+            continue;
+
+        if (homeUsable && p.channel == radio.homeChannel) {
+            if (heard > homeFrameUS) homeFrameUS = heard;
+            if (p.lastDataRxUS && now >= p.lastDataRxUS &&
+                now - p.lastDataRxUS < sessionPeerFreshUS)
+                freshHomeData = true;
+            if (p.lastScheduleUS && now >= p.lastScheduleUS &&
+                now - p.lastScheduleUS < sessionPeerEvidenceUS &&
+                p.lastScheduleUS > homeScheduleUS)
+                homeScheduleUS = p.lastScheduleUS;
+        } else if (isSocial5G(uint8_t(p.channel))) {
+            if (heard >= bestAway5GUS) {
+                bestAway5GUS = heard;
+                bestAway5G = uint8_t(p.channel);
+                bestAway5GBw = advertisedChannelWidth(p.sync.channels, p.sync.opClasses, bestAway5G);
+            }
+        } else if (isSocial2G(uint8_t(p.channel))) {
+            if (heard >= bestAway2GUS) {
+                bestAway2GUS = heard;
+                bestAway2G = uint8_t(p.channel);
+            }
+        }
+
+        if (p.lastScheduleUS && now >= p.lastScheduleUS &&
+            now - p.lastScheduleUS < sessionPeerFreshUS &&
+            p.lastScheduleUS >= newestFreshSchedUS) {
+            const bool hasHome = homeUsable && sequenceContains(p.sync.channels, radio.homeChannel);
+            uint8_t domBw = 20;
+            const uint8_t domCh = dominantSocialChannel(p.sync.channels, p.sync.opClasses, radio, &domBw);
+            if (p.lastScheduleUS > newestFreshSchedUS || domCh || (!newestFreshDominantCh && hasHome)) {
+                newestFreshSchedUS = p.lastScheduleUS;
+                newestFreshSchedHasHome = hasHome;
+                newestFreshDominantCh = domCh;
+                newestFreshDominantBw = domCh ? domBw : 20;
+            }
+        }
+    }
+
+    if (newestFreshSchedUS && newestFreshDominantCh) {
+        return {PeerLocality::OffChannel5G, newestFreshDominantCh, newestFreshDominantBw, true};
+    }
+
+    if (homeUsable) {
+        const uint8_t homeBw = radio.homeWidthMhz >= 40 ? radio.homeWidthMhz : 20;
+        if (freshHomeData)
+            return {PeerLocality::SameChannel, radio.homeChannel, homeBw, false};
+        // Real iPhone 17 Share-Sheet bursts briefly advertise 149/80x5,6/20x1 on 149 without
+        // listing homeChannel even while still associated on homeChannel. Hold SameChannel
+        // until homeChannel has actually been silent for sessionHomeStickyUS (5 s).
+        if (homeFrameUS && now >= homeFrameUS && now - homeFrameUS < sessionHomeStickyUS)
+            return {PeerLocality::SameChannel, radio.homeChannel, homeBw, false};
+        if (newestFreshSchedUS && newestFreshSchedHasHome)
+            return {PeerLocality::SameChannel, radio.homeChannel, homeBw, false};
+    }
+
+    if (bestAway5G && (!radio.offchanEnabled || radio.canVisitSocial(bestAway5G) ||
+                       bestAway5G == radio.homeChannel)) {
+        return {PeerLocality::OffChannel5G, bestAway5G, bestAway5GBw, false};
+    }
+    if (bestAway2G && radio.allow2GVisits && radio.canVisitSocial(bestAway2G)) {
+        return {PeerLocality::OffChannel2G, bestAway2G, 20, false};
+    }
+    if (homeUsable && homeFrameUS) {
+        const uint8_t homeBw = radio.homeWidthMhz >= 40 ? radio.homeWidthMhz : 20;
+        return {PeerLocality::SameChannel, radio.homeChannel, homeBw, false};
+    }
+    if (bestAway5G)
+        return {PeerLocality::OffChannel5G, bestAway5G, bestAway5GBw, false};
+    return {};
+}
+
+// Compute the unified radio session policy from radio profile and active traffic signals.
+inline SessionPolicy evaluateSessionPolicy(const MacRadioProfile &radio,
+                                           bool homeSessionActive,
+                                           bool awaySessionActive,
+                                           uint8_t awayTargetChannel,
+                                           bool awayIdlePeerOnly,
+                                           uint8_t awayTargetWidthMhz = 20)
+{
+    SessionPolicy policy{};
+    const uint8_t homeBw = radio.homeWidthMhz >= 40 ? radio.homeWidthMhz : 20;
+    if (!radio.offchanEnabled || radio.homeIs5GSocial() || radio.isStandalone()) {
+        policy.mode = SessionMode::HomeOnly;
+        policy.awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
+        policy.activeChannel = radio.homeChannel;
+        policy.activeWidthMhz = homeBw;
+        policy.allowOffchanVisits = false;
+        return policy;
+    }
+    if (radio.homeAllowed && homeSessionActive) {
+        policy.mode = SessionMode::HomeSession;
+        policy.awayTlv18 = AwayTlv18Mode::MinimalSocialWithHome;
+        policy.activeChannel = radio.homeChannel;
+        policy.activeWidthMhz = homeBw;
+        policy.allowOffchanVisits = false;
+        return policy;
+    }
+    if (awaySessionActive && radio.canVisitSocial(awayTargetChannel)) {
+        policy.mode = SessionMode::OffChannelSession;
+        policy.awayTlv18 = AwayTlv18Mode::FullAway;
+        policy.activeChannel = awayTargetChannel;
+        policy.activeWidthMhz = awayTargetChannel >= 36 ?
+            (awayTargetWidthMhz >= 80 ? 80 : awayTargetWidthMhz >= 40 ? 40 : 20) : 20;
+        policy.allowOffchanVisits = true;
+        return policy;
+    }
+    policy.mode = SessionMode::Discovery;
+    policy.awayTlv18 = awayIdlePeerOnly ? AwayTlv18Mode::MatchPeerWithHome
+                                        : AwayTlv18Mode::MinimalSocialWithHome;
+    policy.activeChannel = radio.homeAllowed ? radio.homeChannel : radio.preferredSocial5G();
+    policy.activeWidthMhz = radio.homeAllowed ? homeBw : 20;
+    policy.allowOffchanVisits = true;
+    return policy;
+}
+
+// Build the complete immutable SessionPlan contract for all 5 radio topologies:
+// T1 (5G social), T2 (5G non-social), T3 (5G DFS), T4 (2.4G), T5 (standalone).
+inline SessionPlan buildSessionPlan(const MacRadioProfile &radio,
+                                    bool homeSessionActive,
+                                    bool awaySessionActive,
+                                    uint8_t awayTargetChannel,
+                                    bool awayIdlePeerOnly,
+                                    uint8_t awayTargetWidthMhz = 20,
+                                    const uint8_t *peerSyncChannels = nullptr)
+{
+    SessionPlan plan{};
+    plan.policy = evaluateSessionPolicy(radio, homeSessionActive, awaySessionActive,
+                                        awayTargetChannel, awayIdlePeerOnly, awayTargetWidthMhz);
+    plan.dataChannel = plan.policy.activeChannel;
+    plan.dataWidthMhz = plan.policy.activeWidthMhz;
+    plan.allowAwayVisits = plan.policy.allowOffchanVisits;
+
+    if (plan.policy.mode == SessionMode::HomeOnly || plan.policy.mode == SessionMode::HomeSession) {
+        plan.allowHomeData = radio.homeAllowed;
+        plan.minHomeGapMs = 250;
+        plan.suppressHomeBusyBlock = false;
+        return plan;
+    }
+
+    if (plan.policy.mode == SessionMode::OffChannelSession) {
+        // Pure Single-Track Strategy B: anchor all AWDL data, BA, and WCID 14 strictly on
+        // dataChannel so home gaps stay 100% silent for infra Wi-Fi (zero dual-channel split-brain).
+        plan.allowHomeData = false;
+        plan.minHomeGapMs = 60;
+        plan.suppressHomeBusyBlock = true;
+        bool peerHasAway = false;
+        bool peerHasOther = false;
+        if (peerSyncChannels) {
+            for (unsigned i = 0; i < 16; ++i) {
+                if (!peerSyncChannels[i]) continue;
+                if (peerSyncChannels[i] == plan.dataChannel) peerHasAway = true;
+                else peerHasOther = true;
+            }
+        }
+        plan.tlv18.valid = true;
+        if (radio.homeAllowed && peerHasAway && peerHasOther) {
+            for (unsigned i = 0; i < 16; ++i) {
+                if (peerSyncChannels[i] == plan.dataChannel) {
+                    plan.tlv18.channels[i] = plan.dataChannel;
+                    plan.tlv18.widthsMhz[i] = plan.dataWidthMhz;
+                }
+            }
+            plan.policy.awayTlv18 = AwayTlv18Mode::MatchPeerWithHome;
+        } else {
+            // Pure off-channel peer (e.g. Wi-Fi off) or DFS home: full away slots.
+            for (unsigned i = 0; i < 16; ++i) {
+                plan.tlv18.channels[i] = plan.dataChannel;
+                plan.tlv18.widthsMhz[i] = plan.dataWidthMhz;
+            }
+            plan.policy.awayTlv18 = AwayTlv18Mode::FullAway;
+        }
+        return plan;
+    }
+
+    // Discovery mode: home data allowed whenever home itself is allowed (false on DFS).
+    plan.allowHomeData = radio.homeAllowed;
+    plan.minHomeGapMs = 100;
+    plan.suppressHomeBusyBlock = false;
+    return plan;
+}
+
+// Unified TX routing gate combining SessionPlan policy, active radio channel, and peer schedule.
+inline TxGateDecision evaluateTxGate(const SessionPlan &plan,
+                                     bool visitsAvailable,
+                                     bool visiting,
+                                     uint8_t activeChannel,
+                                     uint8_t homeChannel,
+                                     uint8_t preferredPeerChannel,
+                                     bool peerOnHomeNow,
+                                     bool holdWindowOpen)
+{
+    if (!visitsAvailable || !activeChannel)
+        return {TxGateAction::SendNow, activeChannel};
+
+    // Pure Single-Track Strategy B: in OffChannelSession, home gaps are 100% infra-only.
+    // Hold unicast data while on home until the radio enters dataChannel.
+    if (!visiting && activeChannel == homeChannel &&
+        plan.policy.mode == SessionMode::OffChannelSession &&
+        plan.dataChannel && plan.dataChannel != activeChannel)
+        return {TxGateAction::HoldForChannel, plan.dataChannel};
+
+    if (!visiting && activeChannel == homeChannel && plan.allowHomeData && peerOnHomeNow)
+        return {TxGateAction::SendNow, activeChannel};
+
+    if (preferredPeerChannel && preferredPeerChannel != activeChannel && holdWindowOpen)
+        return {TxGateAction::HoldForChannel, preferredPeerChannel};
+
+    return {TxGateAction::SendNow, activeChannel};
+}
+
+// Format a compact per-peer channel sequence summary (e.g. "157/40x1,149/20x2,6/20x1") for ioreg probes.
+inline void formatPeerSequenceSummary(const uint8_t (&channels)[16],
+                                      const uint8_t (&opClasses)[16],
+                                      char *out, size_t capacity)
+{
+    if (!out || !capacity) return;
+    out[0] = '\0';
+    uint8_t seenCh[8] = {};
+    uint8_t seenBw[8] = {};
+    uint8_t seenCnt[8] = {};
+    unsigned unique = 0;
+
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint8_t ch = channels[i];
+        if (!ch) continue;
+        const uint8_t bw = opClassWidthMhz(opClasses[i]);
+        unsigned found = unique;
+        for (unsigned j = 0; j < unique; ++j) {
+            if (seenCh[j] == ch && seenBw[j] == bw) {
+                found = j;
+                break;
+            }
+        }
+        if (found < unique) {
+            ++seenCnt[found];
+        } else if (unique < 8) {
+            seenCh[unique] = ch;
+            seenBw[unique] = bw;
+            seenCnt[unique] = 1;
+            ++unique;
+        }
+    }
+    if (!unique) {
+        if (capacity >= 5) memcpy(out, "none", 5);
+        return;
+    }
+
+    char *p = out;
+    char *end = out + capacity - 1;
+    auto putChar = [&](char c) { if (p < end) *p++ = c; };
+    auto putU32 = [&](uint32_t v) {
+        char tmp[12];
+        unsigned n = 0;
+        do { tmp[n++] = char('0' + (v % 10)); v /= 10; } while (v && n < sizeof(tmp));
+        while (n && p < end) *p++ = tmp[--n];
+    };
+    for (unsigned j = 0; j < unique; ++j) {
+        if (j) putChar(',');
+        putU32(seenCh[j]);
+        if (seenBw[j]) {
+            putChar('/');
+            putU32(seenBw[j]);
+        }
+        putChar('x');
+        putU32(seenCnt[j]);
+    }
+    *p = '\0';
+}
+
+}  // namespace MtkAwdl

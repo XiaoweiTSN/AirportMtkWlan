@@ -138,7 +138,19 @@ private:
     MtkAwdl::VisitTraffic heldVisit{};
     MtkAwdl::AnnouncementSchedule homeAnnouncements{};
     uint8_t infraChannel = 0;
+    bool infraAllowed = false;
     uint8_t activeChannel = 0;
+    MtkAwdl::SessionPolicy currentSessionPolicy{};
+    MtkAwdl::SessionPlan currentSessionPlan{};
+    MtkAwdl::SessionMode publishedSessionMode = MtkAwdl::SessionMode::Discovery;
+    uint8_t publishedSessionChannel = 0;
+    uint8_t publishedSessionWidth = 0;
+    bool publishedAllowHomeData = true;
+    bool sessionStatePublished = false;
+    MtkAwdl::BaTrace sessionTrace;
+    MtkAwdl::MacRadioProfile buildRadioProfile() const;
+    void updateSessionState(const MtkAwdl::MacRadioProfile &radio, const MtkAwdl::SessionPlan &plan,
+                            uint64_t now);
     void observePeerTiming(const uint8_t *, size_t, uint32_t, int32_t rssi, uint64_t rxUS);
     void syncHardwareMac(AirportItlwm *);
     void syncIPv6State(AirportItlwm *);

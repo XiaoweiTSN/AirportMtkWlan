@@ -25,13 +25,14 @@ struct Visit {
     uint16_t dwellMs, homeMs;
     bool active;
     bool aligned = false;
+    uint8_t widthMhz = 20;
 };
 
 struct State {
     Phase phase;
     bool enabled, syncEnabled, twoGHz, openUnicast, normalSwitch, paused, cancelled, dwellTuned, homeTuned;
     uint8_t urgentChannel, lastAwayChannel;
-    uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn;
+    uint64_t urgentUntil, lastAwayData, visitEnd, awaySince, latestReturn, visitEntryLeadUS;
     uint32_t managementVisit, awayMgmtInFlight;
     bool activeVisit, alignedVisit, discoveryBoost, lastSweepBoosted;
     MtkAwdl::VisitPeerWindow peer;
@@ -40,12 +41,26 @@ struct State {
     // Leave time for the five-millisecond TX drain and a same-band radio move.
     static constexpr uint64_t returnMarginUS = 5000 + MtkAwdl::visitLeadUS;
     static constexpr uint64_t maxVisitUS = 400000;
+    static constexpr uint64_t homeBusyGraceUS = 3000000;
     uint16_t dwellMs, homeMs;
     uint8_t slots[16], home, away;
-    uint64_t homeSince, lastHomeData, retryAfter;
+    uint8_t awayWidth, awayCenter;
+    MtkAwdl::SessionMode sessionMode;
+    uint8_t dataChannel, dataWidthMhz;
+    bool allowHomeData;
+    uint16_t minHomeGapMs;
+    bool suppressHomeBusyBlock;
+    uint64_t homeSince, lastHomeData, homeBusyUntil, retryAfter;
     uint32_t enters, returns, fails, pmFail, lastErr, rx, tx;
     uint32_t actionRx, localDataRx, dataAck, dataFailed;
     Latency enterTime, returnTime;
+
+    uint8_t awayWidthMhz() const {
+        if (phase != Phase::Away) return 20;
+        if (awayWidth == 2) return 80;
+        if (awayWidth == 1) return 40;
+        return 20;
+    }
 
     static uint16_t clamp(int value, int low, int high) {
         return uint16_t(value < low ? low : value > high ? high : value);
@@ -94,9 +109,11 @@ struct State {
             const uint64_t lead = entryLead(peer.channel);
             auto run = peer.nextRun(now, phase == Phase::Away ? 0 : lead);
             // If we arrived on the away channel slightly ahead of the scheduled slot start
-            // (because of entry lead), wait in place for it instead of cancelling the visit.
+            // (because of entry lead), wait in place for it instead of cancelling the visit
+            // even if enterTime.last just shrank below the lead used to enter.
+            const uint64_t arrivalLead = visitEntryLeadUS > lead ? visitEntryLeadUS : lead;
             if (phase == Phase::Away && away == peer.channel &&
-                run.endUS && run.enterUS > now && run.enterUS - now <= lead)
+                run.endUS && run.enterUS > now && run.enterUS - now <= arrivalLead)
                 run.enterUS = now;
             if (stayActive) {
                 const auto extended = peer.extendRun(now);
@@ -104,8 +121,11 @@ struct State {
                     run = extended;
             }
             if (!run.endUS || run.enterUS > now) return {};
+            const uint16_t gap = minHomeGapMs ? minHomeGapMs :
+                (sessionMode == MtkAwdl::SessionMode::OffChannelSession ? 60 : 100);
+            const uint8_t widthMhz = (peer.channel >= 36 && peer.widthMhz >= 40) ? peer.widthMhz : 20;
             return {peer.channel, run.endUS, dwellTuned ? dwellMs : uint16_t(maxVisitUS / 1000),
-                    clamp(homeTuned ? homeMs : 100, 100, 2000), true, true};
+                    clamp(homeTuned ? homeMs : gap, gap, 2000), true, true, widthMhz};
         }
 
         // Weight discovery by the host plan. Give a less frequent social channel
@@ -142,9 +162,33 @@ struct State {
         const uint16_t gap = boost && !homeTuned ? (lastSweepBoosted && !urgent && !data ? 420 : 100) : homeMs;
         return {target, UINT64_MAX, dwell, gap, boost, false};
     }
+    // Pure Single-Track Strategy B data-plane gates: mutually exclusive by SessionMode.
+    // HomeOnly / HomeSession / Discovery serve WCID 14 + BA only on home;
+    // OffChannelSession serves WCID 14 + BA only on the away dataChannel.
+    bool homeDataAllowed(uint8_t channel, uint8_t homeTxChannel) const {
+        return phase == Phase::Home && homeTxChannel && channel == homeTxChannel &&
+            sessionMode != MtkAwdl::SessionMode::OffChannelSession;
+    }
+    bool awayDataAllowed(uint8_t channel) const {
+        return phase == Phase::Away && !cancelled && away && channel == away &&
+            sessionMode == MtkAwdl::SessionMode::OffChannelSession;
+    }
+    void noteHomeActivity(uint64_t now, bool data = true) {
+        if (data) lastHomeData = now;
+        const uint64_t until = now + homeBusyGraceUS;
+        if (until > homeBusyUntil) homeBusyUntil = until;
+    }
     bool due(uint64_t now, Visit &visit) const {
         if (phase != Phase::Home || !enabled || !syncEnabled || paused || !home || now < retryAfter ||
-            (lastHomeData && now - lastHomeData < 500000)) return false;
+            sessionMode == MtkAwdl::SessionMode::HomeOnly ||
+            sessionMode == MtkAwdl::SessionMode::HomeSession)
+            return false;
+        const bool suppressBusy = suppressHomeBusyBlock ||
+            sessionMode == MtkAwdl::SessionMode::OffChannelSession;
+        if (!suppressBusy &&
+            ((lastHomeData && now - lastHomeData < 500000) ||
+             (homeBusyUntil && now < homeBusyUntil)))
+            return false;
         visit = plan(now);
         return visit.channel && now - homeSince >= uint64_t(visit.homeMs) * 1000 &&
             visit.end >= now + (visit.aligned ? 30000 : 20000);
@@ -163,13 +207,17 @@ struct State {
 
     // The caller holds the workloop gate on the state-queue worker. Each wait releases it.
     template<class Radio>
-    void visit(Radio &radio, Channel base, Visit request) {
+    void visit(Radio &radio, Channel base, Visit request, Channel visitOverride = {}) {
         const auto target = request.channel;
+        const Channel visitChannel = visitOverride.primary ? visitOverride : Channel{target, 0, target};
+        visitEntryLeadUS = entryLead(target);
         latestReturn = radio.now() + maxVisitUS - returnMarginUS;
         applyPlan(request);
         cancelled = false;
         clearManagement();
         away = target;
+        awayWidth = visitChannel.width;
+        awayCenter = visitChannel.center;
         phase = Phase::Entering;
         radio.changed();
         uint64_t retryUS = 25000;
@@ -183,7 +231,6 @@ struct State {
         if (!error && !cancelled && radio.now() < visitEnd) {
             moved = true;
             const uint32_t filter = radio.filter();
-            const Channel visitChannel{target, 0, target};
             const bool crossBand = (base.primary <= 14) != (target <= 14);
             uint64_t start = radio.now();
             retryUS = 500000;
@@ -233,6 +280,8 @@ struct State {
         }
         phase = Phase::Home;
         away = 0;
+        awayWidth = 0;
+        awayCenter = 0;
         if (pmSent) radio.pm0();
         radio.resume();
         radio.changed();

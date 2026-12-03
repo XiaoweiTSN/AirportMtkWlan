@@ -115,6 +115,7 @@ struct mwx_softc {
     uint8_t sc_awdl_rate_consec_fails = 0;
     uint16_t sc_awdl_rate_window = 0;
     uint8_t sc_awdl_tx_channel = 161;
+    MwxAwdlPeer::ChannelWidth sc_awdl_width{};
     uint32_t sc_awdl_channel_epoch = 7;
     bool sc_awdl_dev_active = true;
     struct {
@@ -167,6 +168,11 @@ int main()
     visit.sc_offchan.enabled = true;
     visit.sc_offchan.phase = Phase::Home;
     assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 8), {CMD_CBW_20MHZ, 149}));
+    // Wide 80 MHz peer installed on 149 remains usable on 5 GHz 80 MHz home 157 without WCID teardown.
+    visit.sc_awdl_width = {CMD_CBW_80MHZ, 155};
+    visit.sc_awdl_peer.width = {CMD_CBW_80MHZ, 155};
+    assert(dataTxd6(&visit) == MwxAwdlPeer::fixedDataRate(expected_vht(1, 9), {CMD_CBW_80MHZ, 155}));
+    visit.sc_awdl_width = {};
     visit.sc_offchan.enabled = false;
     visit.sc_offchan.phase = Phase::Away;
     visit.sc_awdl_peer.channel = 157;
